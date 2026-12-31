@@ -1,0 +1,220 @@
+///|
+priv enum HttpVerb {
+  Get
+  Post
+  Put
+  Delete
+  Unknown
+}
+
+///|
+#derive(Eq, Debug)
+priv enum StatusClass {
+  Ok
+  NotFound
+  Other
+}
+
+///|
+test "x/phf: E2E string decision tree, newline/comma brace syntax, pipe, and scalar match" {
+  let parse_verb = fn(s : String) -> HttpVerb {
+    @phf.static_map!(s, {
+      "GET" => Get
+      "POST" => Post
+      "PUT" => Put
+      "DELETE" => Delete
+      _ => Unknown
+    })
+  }
+  assert_true(parse_verb("GET") is Get)
+  assert_true(parse_verb("POST") is Post)
+  assert_true(parse_verb("PUT") is Put)
+  assert_true(parse_verb("DELETE") is Delete)
+  assert_true(parse_verb("PATCH") is Unknown)
+
+  // Pipe into @phf.phf! with comma-separated arms
+  let code = "POST" |> @phf.phf!({ "GET" => 1, "POST" => 2, _ => 0 })
+  assert_eq(code, 2)
+
+  // Empty map with only wildcard fallback
+  let empty_res = "anything" |> @phf.static_map!({ _ => 99 })
+  assert_eq(empty_res, 99)
+
+  // Scalar constant keys (integers + negative literal)
+  let classify = fn(n : Int) -> StatusClass {
+    @phf.static_map!(n, {
+      200 => Ok
+      404 => NotFound
+      -1 => Other
+      _ => Other
+    })
+  }
+  assert_eq(classify(200), Ok)
+  assert_eq(classify(404), NotFound)
+  assert_eq(classify(-1), Other)
+  assert_eq(classify(500), Other)
+}
+
+///|
+test "x/phf: E2E 36-key compile-time CHD perfect hash table (hits, near-misses, empty, non-ASCII, lazy)" {
+  let mut hit_evals = 0
+  let mut def_evals = 0
+  let lookup = fn(s : String) -> Int {
+    @phf.phf!(s, {
+      "" => { hit_evals += 1; 0 }
+      "a" => 1
+      "ab" => 2
+      "abc" => 3
+      "fn" => 4
+      "let" => 5
+      "mut" => 6
+      "pub" => 7
+      "priv" => 8
+      "struct" => 9
+      "enum" => 10
+      "suberror" => 11
+      "trait" => 12
+      "impl" => 13
+      "type" => 14
+      "match" => 15
+      "if" => 16
+      "else" => 17
+      "for" => 18
+      "while" => 19
+      "loop" => 20
+      "break" => 21
+      "continue" => 22
+      "return" => 23
+      "raise" => 24
+      "try" => 25
+      "catch" => 26
+      "async" => 27
+      "test" => 28
+      "const" => 29
+      "extern" => 30
+      "using" => 31
+      "given" => 32
+      "café" => 33
+      "日本語" => 34
+      "🚀" => 35
+      _ => { def_evals += 1; -1 }
+    })
+  }
+
+  let expected : Array[(String, Int)] = [
+    ("", 0),
+    ("a", 1),
+    ("ab", 2),
+    ("abc", 3),
+    ("fn", 4),
+    ("let", 5),
+    ("mut", 6),
+    ("pub", 7),
+    ("priv", 8),
+    ("struct", 9),
+    ("enum", 10),
+    ("suberror", 11),
+    ("trait", 12),
+    ("impl", 13),
+    ("type", 14),
+    ("match", 15),
+    ("if", 16),
+    ("else", 17),
+    ("for", 18),
+    ("while", 19),
+    ("loop", 20),
+    ("break", 21),
+    ("continue", 22),
+    ("return", 23),
+    ("raise", 24),
+    ("try", 25),
+    ("catch", 26),
+    ("async", 27),
+    ("test", 28),
+    ("const", 29),
+    ("extern", 30),
+    ("using", 31),
+    ("given", 32),
+    ("café", 33),
+    ("日本語", 34),
+    ("🚀", 35),
+  ]
+  for pair in expected {
+    assert_eq(lookup(pair.0), pair.1)
+  }
+  assert_eq(hit_evals, 1)
+  assert_eq(def_evals, 0)
+
+  // Near-misses and non-members must all return default (-1)
+  let misses : Array[String] = [
+    " ",
+    "b",
+    "abcd",
+    "FN",
+    "lett",
+    "match_",
+    "return1",
+    "cafe",
+    "日本",
+    "🛸",
+    "very_long_non_member_key_0123456789",
+  ]
+  for m in misses {
+    assert_eq(lookup(m), -1)
+  }
+  assert_eq(hit_evals, 1)
+  assert_eq(def_evals, misses.length())
+}
+
+///|
+test "x/phf: E2E unparenthesized arrow-lambda values in static_map!" {
+  let comma_op = fn(name : String) -> (Int) -> Int {
+    @phf.static_map!(name, {
+      "inc" => x => x + 1,
+      "dec" => x => x - 1,
+      _ => x => x,
+    })
+  }
+  assert_eq(comma_op("inc")(10), 11)
+  assert_eq(comma_op("dec")(10), 9)
+  assert_eq(comma_op("noop")(10), 10)
+
+  let nl_op = fn(name : String) -> (Int) -> Int {
+    @phf.static_map!(name, {
+      "inc" => x => x + 1
+      "dec" => x => x - 1
+      "zero" => _ => 0
+      _ => x => x
+    })
+  }
+  assert_eq(nl_op("inc")(41), 42)
+  assert_eq(nl_op("dec")(41), 40)
+  assert_eq(nl_op("zero")(41), 0)
+  assert_eq(nl_op("other")(41), 41)
+}
+
+///|
+test "x/phf: E2E UInt64 high-bit scalar keys and re-zonked Option return type" {
+  let classify_u64 = fn(u : UInt64) -> Int {
+    @phf.static_map!(u, {
+      0x8000_0000_0000_0000UL => 1
+      18446744073709551615UL => 2
+      _ => 0
+    })
+  }
+  assert_eq(classify_u64(0x8000_0000_0000_0000UL), 1)
+  assert_eq(classify_u64(0xffff_ffff_ffff_ffffUL), 2)
+  assert_eq(classify_u64(42UL), 0)
+
+  let lookup_opt = fn(s : String) {
+    @phf.static_map!(s, {
+      "empty" => None
+      "one" => Some(1)
+      _ => None
+    })
+  }
+  assert_eq(lookup_opt("empty"), None)
+  assert_eq(lookup_opt("one"), Some(1))
+  assert_eq(lookup_opt("other"), None)
+}
+

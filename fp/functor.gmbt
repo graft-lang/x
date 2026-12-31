@@ -1,0 +1,94 @@
+///|
+/// Covariant unary type-constructor functor (`Self[_]`).
+pub(open) trait Functor where Self[_] {
+  fn[A, B] fmap(fa : Self[A], f : (A) -> B) -> Self[B]
+}
+
+///|
+/// Covariant binary type-constructor bifunctor (`Self[_, _]`).
+pub(open) trait Bifunctor where Self[_, _] {
+  fn[A, B, C, D] bimap(
+    fab : Self[A, B],
+    f : (A) -> C,
+    g : (B) -> D,
+  ) -> Self[C, D]
+}
+
+///|
+pub impl Functor for Option[_] {
+  fn fmap(fa, f) {
+    match fa {
+      Some(x) => Some(f(x))
+      None => None
+    }
+  }
+}
+
+///|
+pub impl[E] Functor for Result[_, E] {
+  fn fmap(fa, f) {
+    match fa {
+      Ok(x) => Ok(f(x))
+      Err(e) => Err(e)
+    }
+  }
+}
+
+///|
+pub impl Functor for Array[_] {
+  fn fmap(fa, f) {
+    fa.map(f)
+  }
+}
+
+///|
+pub impl Functor for FixedArray[_] {
+  fn fmap(fa, f) {
+    fa.map(f)
+  }
+}
+
+///|
+pub impl Functor for ReadOnlyArray[_] {
+  fn fmap(fa, f) {
+    fa.map(f)
+  }
+}
+
+///|
+pub impl Bifunctor for Result[_, _] {
+  fn bimap(fab, f, g) {
+    match fab {
+      Ok(a) => Ok(f(a))
+      Err(b) => Err(g(b))
+    }
+  }
+}
+
+///|
+/// Maps `f` over any unary `Functor` (monomorphized per call-site constructor,
+/// with pre-specialized exports for `Option`, `Result`, `Array`, `FixedArray`,
+/// and `ReadOnlyArray`).
+#graft.monomorph
+#graft.specialize(
+  Option[_],
+  Result[_, E],
+  Array[_],
+  FixedArray[_],
+  ReadOnlyArray[_]
+)
+pub fn[F[_] : Functor, A, B] map_over(fa : F[A], f : (A) -> B) -> F[B] {
+  F::fmap(fa, f)
+}
+
+///|
+/// Maps `f` and `g` over both type positions of any `Bifunctor`.
+#graft.monomorph
+#graft.specialize(Result[_, _])
+pub fn[F[_, _] : Bifunctor, A, B, C, D] bimap_over(
+  fab : F[A, B],
+  f : (A) -> C,
+  g : (B) -> D,
+) -> F[C, D] {
+  F::bimap(fab, f, g)
+}

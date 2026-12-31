@@ -1,0 +1,678 @@
+///|
+fn zero_default_quote(ty : @elab.Ty) -> @elab.Quote? {
+  match ty {
+    Prim(Unit) => Some(@graft.quote! { () })
+    Prim(Bool) => Some(@graft.quote! { false })
+    Prim(Byte) => Some(@graft.quote! { b'\x00' })
+    Prim(Char) => Some(@graft.quote! { '\u{0}' })
+    Prim(Int16) => Some(@graft.quote! { (0 : Int16) })
+    Prim(UInt16) => Some(@graft.quote! { (0 : UInt16) })
+    Prim(Int) => Some(@graft.quote! { 0 })
+    Prim(UInt) => Some(@graft.quote! { 0U })
+    Prim(Int64) => Some(@graft.quote! { 0L })
+    Prim(UInt64) => Some(@graft.quote! { 0UL })
+    Prim(Float) => Some(@graft.quote! { (0.0 : Float) })
+    Prim(Double) => Some(@graft.quote! { 0.0 })
+    Prim(String) => Some(@graft.quote! { "" })
+    Prim(Bytes) => Some(@graft.quote! { b"" })
+    Option(_) | Named({ pkg: "", name: "Option" }, [_]) =>
+      Some(@graft.quote! { None })
+    _ => None
+  }
+}
+
+///|
+fn needs_slot_reset(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(
+      Unit
+      | Bool
+      | Byte
+      | Char
+      | Int16
+      | UInt16
+      | Int
+      | UInt
+      | Int64
+      | UInt64
+      | Float
+      | Double
+    ) => false
+    _ => true
+  }
+}
+
+///|
+priv struct SoaCol {
+  col_name : String
+  param_name : String
+  field_name : String? // Some(name) for record struct, None for tuple struct
+  tuple_index : Int
+  is_priv : Bool
+  ty : @elab.Ty
+  span : @elab.Span
+}
+
+///|
+fn soa_item_field_expr(
+  item_id : @elab.Ident,
+  col : SoaCol,
+) -> @elab.Quote {
+  match col.field_name {
+    Some(fname) => {
+      let fid = @elab.Ident::raw(fname, span=col.span)
+      @graft.quote! { $item_id.$fid }
+    }
+    None => {
+      let idx = col.tuple_index
+      @graft.quote! { $item_id.$idx }
+    }
+  }
+}
+
+///|
+fn soa_reset_value(
+  col : SoaCol,
+  self_id : @elab.Ident,
+  fill_id : @elab.Ident,
+  from_self : Bool,
+) -> @elab.Quote {
+  match zero_default_quote(col.ty) {
+    Some(q) => q
+    None =>
+      if from_self {
+        match col.field_name {
+          Some(fname) => {
+            let fid = @elab.Ident::raw(fname, span=col.span)
+            @graft.quote! { $self_id.__soa_fill.$fid }
+          }
+          None => {
+            let idx = col.tuple_index
+            @graft.quote! { $self_id.__soa_fill.$idx }
+          }
+        }
+      } else {
+        soa_item_field_expr(fill_id, col)
+      }
+  }
+}
+
+///|
+fn soa_fn_item(
+  is_pub : Bool,
+  fn_tps : @elab.Quote,
+  soa_id : @elab.Ident,
+  method_name : String,
+  params : @elab.Quote,
+  ret : @elab.Quote,
+  body : @elab.Quote,
+  extra_attrs~ : Array[@elab.Quote] = [],
+) -> @elab.Quote {
+  let m_id = @elab.Ident::raw(method_name)
+  let attrs : Array[@elab.Quote] = []
+  for a in extra_attrs {
+    attrs.push(a)
+  }
+  if !is_pub {
+    attrs.push(@graft.quote! { #warnings("-unused_value") })
+  }
+  if attrs.is_empty() {
+    if is_pub {
+      @graft.quote! {
+        pub fn$fn_tps $soa_id::$m_id($params) -> $ret {
+          $body
+        }
+      }
+    } else {
+      @graft.quote! {
+        fn$fn_tps $soa_id::$m_id($params) -> $ret {
+          $body
+        }
+      }
+    }
+  } else if is_pub {
+    @graft.quote! {
+      $*(attrs, "\n")
+      pub fn$fn_tps $soa_id::$m_id($params) -> $ret {
+        $body
+      }
+    }
+  } else {
+    @graft.quote! {
+      $*(attrs, "\n")
+      fn$fn_tps $soa_id::$m_id($params) -> $ret {
+        $body
+      }
+    }
+  }
+}
+
+///|
+fn soa_reconstruct_item(
+  name_id : @elab.Ident,
+  is_tuple : Bool,
+  cols : Array[SoaCol],
+  self_id : @elab.Ident,
+  idx_id : @elab.Ident,
+) -> @elab.Quote {
+  if is_tuple {
+    let args : Array[@elab.Quote] = []
+    for c in cols {
+      let cid = @elab.Ident::raw(c.col_name, span=c.span)
+      args.push(@graft.quote! { $self_id.$cid[$idx_id] })
+    }
+    @graft.quote! { $name_id($*(args, ", ")) }
+  } else {
+    let fields : Array[@elab.Quote] = []
+    for c in cols {
+      let cid = @elab.Ident::raw(c.col_name, span=c.span)
+      fields.push(@graft.quote! { $cid: $self_id.$cid[$idx_id], })
+    }
+    @graft.quote! {
+      $name_id::{
+        $*(fields, "\n")
+      }
+    }
+  }
+}
+
+///|
+/// Unified Structure-of-Arrays declaration elaborator (`#@soa.soa`).
+///
+/// Generates `<Name>SoA[T...]` for record structs, tuple structs, and generic
+/// structs, with MoonBit `core`-consistent indexing (`at` / `#alias("_[_]")`,
+/// `get -> T?`, `set` / `#alias("_[_]=_")`), GC-safe slot reset, and collision-
+/// free handling of fields named `self`.
+#graft.decl_elab("soa")
+pub fn elab_soa(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let span = site.span()
+  let (name, is_pub, type_params, decl_span, is_tuple, cols, args_stx) : (
+    String,
+    Bool,
+    Array[String],
+    @elab.Span,
+    Bool,
+    Array[SoaCol],
+    @elab.Syntax,
+  ) = match site {
+    Attr(target=Struct(s), args~, ..) => {
+      let cs : Array[SoaCol] = []
+      for i, f in s.fields {
+        let pname = if f.name == "self" { "__soa_f_self" } else { f.name }
+        cs.push(
+          {
+            col_name: f.name,
+            param_name: pname,
+            field_name: Some(f.name),
+            tuple_index: i,
+            is_priv: f.vis is Private,
+            ty: f.ty,
+            span: f.span,
+          },
+        )
+      }
+      (s.name, s.vis.is_pub(), s.type_params, s.span, false, cs, args)
+    }
+    Attr(target=TupleStruct(ts), args~, ..) => {
+      let cs : Array[SoaCol] = []
+      for i, fty in ts.fields {
+        let cname = "f\{i}"
+        cs.push(
+          {
+            col_name: cname,
+            param_name: cname,
+            field_name: None,
+            tuple_index: i,
+            is_priv: false,
+            ty: fty,
+            span: ts.span,
+          },
+        )
+      }
+      (ts.name, ts.vis.is_pub(), ts.type_params, ts.span, true, cs, args)
+    }
+    Attr(..) => ctx.fail("#@soa.soa only applies to structs", span~)
+    _ => ctx.fail("#@soa.soa must be used as a struct attribute", span~)
+  }
+  if !args_stx.raw.trim().is_empty() {
+    ctx.fail("#@soa.soa does not accept arguments", span=args_stx.span)
+  }
+  if cols.is_empty() {
+    ctx.fail("#@soa.soa requires at least one field", span~)
+  }
+  let name_id = @elab.Ident::raw(name, span=decl_span)
+  let soa_name = "\{name}SoA"
+  let soa_id = @elab.Ident::raw(soa_name, span=decl_span)
+  let tps_q = @elab.Quote::type_params(type_params)
+  let item_ty_q = if type_params.is_empty() {
+    @graft.quote! { $name_id }
+  } else {
+    @graft.quote! { $name_id$tps_q }
+  }
+  let soa_ty_q = if type_params.is_empty() {
+    @graft.quote! { $soa_id }
+  } else {
+    @graft.quote! { $soa_id$tps_q }
+  }
+
+  let mut all_have_defaults = true
+  let mut has_any_reset = false
+  let mut has_priv_field = false
+  for c in cols {
+    if zero_default_quote(c.ty) is None {
+      all_have_defaults = false
+    }
+    if needs_slot_reset(c.ty) {
+      has_any_reset = true
+    }
+    if c.is_priv {
+      has_priv_field = true
+    }
+  }
+
+  let self_id = @elab.Ident::raw("self")
+  let fill_id = @elab.Ident::raw("__soa_fill_arg")
+  let item_id = @elab.Ident::raw("__soa_item")
+  let idx_id = @elab.Ident::raw("__soa_idx")
+  let last_id = @elab.Ident::raw("__soa_last")
+
+  let col_decls : Array[@elab.Quote] = []
+  let init_cols : Array[@elab.Quote] = []
+  let push_stmts : Array[@elab.Quote] = []
+  let push_field_params : Array[@elab.Quote] = []
+  let push_field_stmts : Array[@elab.Quote] = []
+  let push_field_owned : Array[@elab.Quote] = []
+  let swap_move_stmts : Array[@elab.Quote] = []
+  let reset_stmts : Array[@elab.Quote] = []
+  let swap_reset_stmts : Array[@elab.Quote] = []
+
+  push_field_params.push(@graft.quote! { self : $soa_ty_q })
+  for c in cols {
+    if c.col_name == "__soa_len" ||
+      c.col_name == "__soa_cap" ||
+      c.col_name == "__soa_fill" ||
+      c.col_name == "__soa_idx" ||
+      c.col_name == "__soa_last" ||
+      c.col_name == "__soa_item" ||
+      c.col_name == "__soa_fill_arg" ||
+      c.col_name == "__soa_f_self" {
+      ctx.fail(
+        "#@soa.soa field '\{c.col_name}' conflicts with reserved internal SoA field/local",
+        span=c.span,
+      )
+    }
+    if c.col_name == "length" ||
+      c.col_name == "capacity" ||
+      c.col_name == "is_empty" ||
+      c.col_name == "push" ||
+      c.col_name == "try_push" ||
+      c.col_name == "push_fields" ||
+      c.col_name == "pop" ||
+      c.col_name == "swap_remove" ||
+      c.col_name == "clear" ||
+      c.col_name == "at" ||
+      c.col_name == "get" ||
+      c.col_name == "set" {
+      ctx.fail(
+        "#@soa.soa field '\{c.col_name}' collides with generated method '\{soa_name}::\{c.col_name}'",
+        span=c.span,
+      )
+    }
+    let cid = @elab.Ident::raw(c.col_name, span=c.span)
+    let pid = @elab.Ident::raw(c.param_name, span=c.span)
+    let cty = c.ty
+    if is_pub && c.is_priv {
+      col_decls.push(@graft.quote! { priv $cid : FixedArray[$cty] })
+    } else {
+      col_decls.push(@graft.quote! { $cid : FixedArray[$cty] })
+    }
+    let init_val = soa_reset_value(c, self_id, fill_id, false)
+    init_cols.push(@graft.quote! { $cid: FixedArray::make(n, $init_val), })
+    let item_f = soa_item_field_expr(item_id, c)
+    push_stmts.push(@graft.quote! { self.$cid[$idx_id] = $item_f })
+    push_field_params.push(@graft.quote! { $pid : $cty })
+    push_field_stmts.push(@graft.quote! { self.$cid[$idx_id] = $pid })
+    if needs_slot_reset(c.ty) {
+      push_field_owned.push(@graft.quote! { $pid })
+    }
+    swap_move_stmts.push(@graft.quote! { self.$cid[$idx_id] = self.$cid[$last_id] })
+    if needs_slot_reset(c.ty) {
+      let reset_val = soa_reset_value(c, self_id, fill_id, true)
+      reset_stmts.push(@graft.quote! { self.$cid[$idx_id] = $reset_val })
+      swap_reset_stmts.push(@graft.quote! { self.$cid[$last_id] = $reset_val })
+    }
+  }
+
+  let items : Array[@elab.Quote] = []
+  let meta_decls : Array[@elab.Quote] = if is_pub {
+    if all_have_defaults {
+      [
+        @graft.quote! { priv mut __soa_len : Int },
+        @graft.quote! { priv __soa_cap : Int },
+      ]
+    } else {
+      [
+        @graft.quote! { priv mut __soa_len : Int },
+        @graft.quote! { priv __soa_cap : Int },
+        @graft.quote! { priv __soa_fill : $item_ty_q },
+      ]
+    }
+  } else if all_have_defaults {
+    [@graft.quote! { mut __soa_len : Int }, @graft.quote! { __soa_cap : Int }]
+  } else {
+    [
+      @graft.quote! { mut __soa_len : Int },
+      @graft.quote! { __soa_cap : Int },
+      @graft.quote! { __soa_fill : $item_ty_q },
+    ]
+  }
+  items.push(
+    if is_pub {
+      @graft.quote! {
+        pub struct $soa_id$tps_q {
+          $*(col_decls, "\n")
+          $*(meta_decls, "\n")
+        }
+      }
+    } else {
+      @graft.quote! {
+        struct $soa_id$tps_q {
+          $*(col_decls, "\n")
+          $*(meta_decls, "\n")
+        }
+      }
+    },
+  )
+
+  let new_params = if all_have_defaults {
+    @graft.quote! { cap : Int }
+  } else {
+    @graft.quote! { cap : Int, $fill_id : $item_ty_q }
+  }
+  let new_meta_inits : Array[@elab.Quote] = if all_have_defaults {
+    [@graft.quote! { __soa_len: 0, }, @graft.quote! { __soa_cap: n, }]
+  } else {
+    [
+      @graft.quote! { __soa_len: 0, },
+      @graft.quote! { __soa_cap: n, },
+      @graft.quote! { __soa_fill: $fill_id, },
+    ]
+  }
+  let new_attrs : Array[@elab.Quote] = if all_have_defaults {
+    []
+  } else {
+    [@graft.quote! { #owned($fill_id) }]
+  }
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "new",
+      new_params,
+      soa_ty_q,
+      @graft.quote! {
+        let n = if cap < 0 { 0 } else { cap }
+        $soa_id::{
+          $*(init_cols, "\n")
+          $*(new_meta_inits, "\n")
+        }
+      },
+      extra_attrs=new_attrs,
+    ),
+  )
+
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "length",
+      @graft.quote! { self : $soa_ty_q },
+      @graft.quote! { Int },
+      @graft.quote! { self.__soa_len },
+      extra_attrs=[@graft.quote! { #inline }],
+    ),
+  )
+
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "capacity",
+      @graft.quote! { self : $soa_ty_q },
+      @graft.quote! { Int },
+      @graft.quote! { self.__soa_cap },
+      extra_attrs=[@graft.quote! { #inline }],
+    ),
+  )
+
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "is_empty",
+      @graft.quote! { self : $soa_ty_q },
+      @graft.quote! { Bool },
+      @graft.quote! { self.__soa_len == 0 },
+      extra_attrs=[@graft.quote! { #inline }],
+    ),
+  )
+
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "try_push",
+      @graft.quote! { self : $soa_ty_q, $item_id : $item_ty_q },
+      @graft.quote! { Bool },
+      @graft.quote! {
+        if self.__soa_len >= self.__soa_cap {
+          return false
+        }
+        let $idx_id = self.__soa_len
+        $*(push_stmts, "\n")
+        self.__soa_len = $idx_id + 1
+        true
+      },
+      extra_attrs=[@graft.quote! { #owned($item_id) }],
+    ),
+  )
+
+  let push_err = @elab.Lit::str("\{soa_name}::push: capacity exceeded")
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "push",
+      @graft.quote! { self : $soa_ty_q, $item_id : $item_ty_q },
+      @graft.quote! { Unit },
+      @graft.quote! {
+        if !$soa_id::try_push(self, $item_id) {
+          abort($push_err)
+        }
+      },
+      extra_attrs=[@graft.quote! { #owned($item_id) }],
+    ),
+  )
+
+  let push_fields_err = @elab.Lit::str(
+    "\{soa_name}::push_fields: capacity exceeded",
+  )
+  let push_fields_attrs : Array[@elab.Quote] = if push_field_owned.is_empty() {
+    []
+  } else {
+    [@graft.quote! { #owned($*(push_field_owned, ", ")) }]
+  }
+  items.push(
+    soa_fn_item(
+      is_pub && !has_priv_field,
+      tps_q,
+      soa_id,
+      "push_fields",
+      @graft.quote! { $*(push_field_params, ", ") },
+      @graft.quote! { Unit },
+      @graft.quote! {
+        if self.__soa_len >= self.__soa_cap {
+          abort($push_fields_err)
+        }
+        let $idx_id = self.__soa_len
+        $*(push_field_stmts, "\n")
+        self.__soa_len = $idx_id + 1
+      },
+      extra_attrs=push_fields_attrs,
+    ),
+  )
+
+  let read_item_q = soa_reconstruct_item(name_id, is_tuple, cols, self_id, idx_id)
+
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "pop",
+      @graft.quote! { self : $soa_ty_q },
+      @graft.quote! { $item_ty_q? },
+      @graft.quote! {
+        if self.__soa_len == 0 {
+          return None
+        }
+        let $idx_id = self.__soa_len - 1
+        self.__soa_len = $idx_id
+        let item : $item_ty_q = $read_item_q
+        $*(reset_stmts, "\n")
+        Some(item)
+      },
+    ),
+  )
+
+  let swap_remove_err = @elab.Lit::str(
+    "\{soa_name}::swap_remove: index out of bounds",
+  )
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "swap_remove",
+      @graft.quote! { self : $soa_ty_q, $idx_id : Int },
+      item_ty_q,
+      @graft.quote! {
+        if $idx_id < 0 || $idx_id >= self.__soa_len {
+          abort($swap_remove_err)
+        }
+        let $last_id = self.__soa_len - 1
+        self.__soa_len = $last_id
+        let item : $item_ty_q = $read_item_q
+        if $idx_id != $last_id {
+          $*(swap_move_stmts, "\n")
+        }
+        $*(swap_reset_stmts, "\n")
+        item
+      },
+    ),
+  )
+
+  let clear_body = if has_any_reset {
+    @graft.quote! {
+      for $idx_id in 0..<self.__soa_len {
+        $*(reset_stmts, "\n")
+      }
+      self.__soa_len = 0
+    }
+  } else {
+    @graft.quote! { self.__soa_len = 0 }
+  }
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "clear",
+      @graft.quote! { self : $soa_ty_q },
+      @graft.quote! { Unit },
+      clear_body,
+    ),
+  )
+
+  // MoonBit core-consistent naming:
+  // - `at(i) -> T` (aliased as `_[_]`) panics on out-of-bounds
+  // - `get(i) -> T?` returns `None` on out-of-bounds
+  // - `set(i, item)` (aliased as `_[_]=_`) panics on out-of-bounds
+  let at_err = @elab.Lit::str("\{soa_name}::at: index out of bounds")
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "at",
+      @graft.quote! { self : $soa_ty_q, $idx_id : Int },
+      item_ty_q,
+      @graft.quote! {
+        if $idx_id < 0 || $idx_id >= self.__soa_len {
+          abort($at_err)
+        }
+        $read_item_q
+      },
+      extra_attrs=[@graft.quote! { #alias("_[_]") }],
+    ),
+  )
+
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "get",
+      @graft.quote! { self : $soa_ty_q, $idx_id : Int },
+      @graft.quote! { $item_ty_q? },
+      @graft.quote! {
+        if $idx_id < 0 || $idx_id >= self.__soa_len {
+          return None
+        }
+        Some($read_item_q)
+      },
+    ),
+  )
+
+  let set_err = @elab.Lit::str("\{soa_name}::set: index out of bounds")
+  items.push(
+    soa_fn_item(
+      is_pub,
+      tps_q,
+      soa_id,
+      "set",
+      @graft.quote! { self : $soa_ty_q, $idx_id : Int, $item_id : $item_ty_q },
+      @graft.quote! { Unit },
+      @graft.quote! {
+        if $idx_id < 0 || $idx_id >= self.__soa_len {
+          abort($set_err)
+        }
+        $*(push_stmts, "\n")
+      },
+      extra_attrs=[
+        @graft.quote! { #alias("_[_]=_") },
+        @graft.quote! { #owned($item_id) },
+      ],
+    ),
+  )
+
+  ctx.record_hover(
+    @elab.HoverTip::new(
+      span,
+      "**`\{soa_name}`** — FixedArray SoA (\{cols.length()} columns)",
+    ),
+  )
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="soa(\{cols.length()} columns)",
+  )
+}

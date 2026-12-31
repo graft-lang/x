@@ -1,0 +1,144 @@
+///|
+#derive(Eq, Debug)
+#@soa.soa
+priv struct Particle {
+  x : Double
+  y : Double
+  mass : Float
+}
+
+///|
+#derive(Eq, Debug)
+#@soa.soa
+priv struct Tagged[T] {
+  id : Int
+  payload : T
+}
+
+///|
+#derive(Eq, Debug)
+#@soa.soa
+priv struct Vec2(Double, Double)
+
+///|
+#derive(Eq, Debug)
+#@soa.soa
+priv struct ReservedLocalFieldRecord {
+  item : Int
+  idx : Int
+  label : String
+}
+
+///|
+test "x/soa: record struct, at/_[_]/get/set, generic struct, tuple struct, and internal-name fields" {
+  let ps = ParticleSoA::new(4)
+  assert_eq(ps.length(), 0)
+  assert_eq(ps.is_empty(), true)
+  ps.push({ x: 1.0, y: 2.0, mass: (3.0 : Float) })
+  ps.push_fields(4.0, 5.0, (6.0 : Float))
+  assert_eq(ps.length(), 2)
+  assert_eq(ps.at(0), { x: 1.0, y: 2.0, mass: (3.0 : Float) })
+  assert_eq(ps[1], { x: 4.0, y: 5.0, mass: (6.0 : Float) })
+  assert_eq(ps.get(0), Some({ x: 1.0, y: 2.0, mass: (3.0 : Float) }))
+  assert_eq(ps.get(2), None)
+  assert_eq(ps.get(-1), None)
+  ps[0] = { x: 9.0, y: 8.0, mass: (7.0 : Float) }
+  assert_eq(ps[0].x, 9.0)
+  assert_eq(ps.x[0], 9.0)
+
+  // Generic struct SoA
+  let ts : TaggedSoA[String] = TaggedSoA::new(3, { id: 0, payload: "" })
+  ts.push({ id: 10, payload: "ada" })
+  ts.push_fields(20, "grace")
+  assert_eq(ts[0], { id: 10, payload: "ada" })
+  assert_eq(ts.get(1), Some({ id: 20, payload: "grace" }))
+  assert_eq(ts.pop(), Some({ id: 20, payload: "grace" }))
+
+  // Tuple struct SoA
+  let vs = Vec2SoA::new(2)
+  vs.push(Vec2(1.5, 2.5))
+  vs.push_fields(3.5, 4.5)
+  assert_eq(vs[0], Vec2(1.5, 2.5))
+  assert_eq(vs.get(1), Some(Vec2(3.5, 4.5)))
+  assert_eq(vs.f0[1], 3.5)
+
+  // Fields named `item` and `idx` do not collide with generated SoA locals
+  let ss = ReservedLocalFieldRecordSoA::new(2)
+  ss.push({ item: 42, idx: 7, label: "ok" })
+  ss.push_fields(99, 8, "second")
+  assert_eq(ss[0], { item: 42, idx: 7, label: "ok" })
+  assert_eq(ss[1], { item: 99, idx: 8, label: "second" })
+}
+
+///|
+#derive(Eq, Debug)
+#@soa.soa
+priv struct SelfAndOpt {
+  self : Int
+  note : String?
+  code : Option[Int]
+}
+
+///|
+#derive(Eq, Debug)
+#@soa.soa
+priv struct OptBox[T] {
+  id : Int
+  payload : T?
+}
+
+///|
+test "x/soa: field named self and Option[T] zero-default without dummy fill args E2E" {
+  // No fill argument needed because Int and Option[_] all have zero-defaults!
+  let rs = SelfAndOptSoA::new(3)
+  rs.push({ self: 10, note: Some("hi"), code: Some(200) })
+  rs.push_fields(20, None, None)
+  assert_eq(rs.length(), 2)
+  assert_eq(rs[0], { self: 10, note: Some("hi"), code: Some(200) })
+  assert_eq(rs.self[0], 10)
+  assert_eq(rs.get(1), Some({ self: 20, note: None, code: None }))
+  assert_eq(rs.pop(), Some({ self: 20, note: None, code: None }))
+  assert_eq(rs.note[1], None)
+  rs.clear()
+  assert_eq(rs.is_empty(), true)
+  assert_eq(rs.note[0], None)
+
+  // Generic struct with Option[T] field also requires no dummy fill argument!
+  let ob : OptBoxSoA[String] = OptBoxSoA::new(2)
+  ob.push({ id: 1, payload: Some("alpha") })
+  ob.push_fields(2, None)
+  assert_eq(ob[0], { id: 1, payload: Some("alpha") })
+  assert_eq(ob[1], { id: 2, payload: None })
+  assert_eq(ob.pop(), Some({ id: 2, payload: None }))
+  assert_eq(ob.payload[1], None)
+}
+
+///|
+#derive(Eq, Debug)
+priv struct SecretToken {
+  code : Int
+}
+
+///|
+#derive(Eq, Debug)
+#@soa.soa
+pub struct PublicWithSecret {
+  id : Int
+  priv secret : SecretToken
+}
+
+///|
+test "x/soa: pub struct with priv field of private type compiles and works E2E" {
+  let fill : PublicWithSecret = { id: 0, secret: { code: 0 } }
+  let soa = PublicWithSecretSoA::new(3, fill)
+  soa.push({ id: 1, secret: { code: 101 } })
+  soa.push_fields(2, { code: 202 })
+  assert_eq(soa.length(), 2)
+  assert_eq(soa[0], { id: 1, secret: { code: 101 } })
+  assert_eq(soa[1], { id: 2, secret: { code: 202 } })
+  assert_eq(soa.pop(), Some({ id: 2, secret: { code: 202 } }))
+  soa.clear()
+  assert_eq(soa.is_empty(), true)
+}
+
+

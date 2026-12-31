@@ -1,0 +1,1148 @@
+///|
+const CHD_THRESHOLD : Int = 16
+
+///|
+fn effective_tokens(stx : @elab.Syntax) -> Array[@elab.TokenTree] {
+  if !stx.tokens.is_empty() {
+    stx.tokens
+  } else if !stx.raw.trim().is_empty() {
+    @elab.Syntax::from_raw(stx.raw).tokens
+  } else {
+    []
+  }
+}
+
+///|
+fn unwrap_outer_parens(
+  toks : Array[@elab.TokenTree],
+) -> Array[@elab.TokenTree] {
+  let mut cur = toks
+  while cur.length() == 1 {
+    match cur[0] {
+      Group(delim=Paren, inner~, ..) if !inner.is_empty() => cur = inner
+      _ => break
+    }
+  }
+  cur
+}
+
+///|
+fn is_wildcard_key(stx : @elab.Syntax) -> Bool {
+  let toks = unwrap_outer_parens(effective_tokens(stx))
+  match toks {
+    [Token(kind=Keyword | Punct | Ident, text="_", ..)] => true
+    _ => false
+  }
+}
+
+///|
+/// Checks whether the raw source slice of `table_stx` contains a line break
+/// between `prev` and `cur`. Returns `None` if source spans are unavailable.
+fn has_newline_between(
+  table_stx : @elab.Syntax,
+  prev : @elab.TokenTree,
+  cur : @elab.TokenTree,
+) -> Bool? {
+  if table_stx.raw.is_empty() {
+    return None
+  }
+  let ps = prev.span()
+  let cs = cur.span()
+  if ps.is_empty() || cs.is_empty() {
+    return None
+  }
+  let base = table_stx.span.start
+  let rel_s = ps.end - base
+  let rel_e = cs.start - base
+  if rel_s < 0 || rel_e < rel_s || rel_e > table_stx.raw.length() {
+    return None
+  }
+  for idx in rel_s..<rel_e {
+    let cu = table_stx.raw.code_unit_at(idx).to_int()
+    if cu == 0x0a || cu == 0x0d {
+      return Some(true)
+    }
+  }
+  Some(false)
+}
+
+///|
+/// Returns `true` if `tok` can legally end a value expression (so a following
+/// newline can terminate an arm rather than continuing an operator/keyword).
+fn can_end_expr(tok : @elab.TokenTree) -> Bool {
+  match tok {
+    Group(..) => true
+    Token(
+      kind=Ident
+      | UpperIdent
+      | IntLit
+      | FloatLit
+      | StringLit
+      | CharLit
+      | BytesLit
+      | Other,
+      ..
+    ) => true
+    Token(kind=Keyword, text~, ..) =>
+      match text {
+        "true" | "false" | "_" | "self" | "break" | "continue" | "return" =>
+          true
+        _ => false
+      }
+    Token(kind=Punct, text~, ..) =>
+      match text {
+        "?" | "!" | "_" => true
+        _ => false
+      }
+    Token(kind=DocComment, ..) => false
+  }
+}
+
+///|
+fn is_phf_ascii_digit(cu : Int) -> Bool {
+  cu >= 0x30 && cu <= 0x39
+}
+
+///|
+fn int_lit_token_text(tok : @elab.TokenTree) -> String? {
+  match tok {
+    Token(kind=IntLit, text~, ..) => Some(text)
+    Token(kind=Punct | Other, text~, ..) if !text.is_empty() &&
+      is_phf_ascii_digit(text.code_unit_at(0).to_int()) =>
+      if @elab.parse_int64_lit(text) is Some(_) ||
+        parse_uint64_lit(text) is Some(_) {
+        Some(text)
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+fn is_float_lit_token(tok : @elab.TokenTree) -> Bool {
+  match tok {
+    Token(kind=FloatLit, ..) => true
+    Token(kind=Punct | Other, text~, ..) if !text.is_empty() &&
+      is_phf_ascii_digit(text.code_unit_at(0).to_int()) =>
+      @elab.Syntax::from_raw(text).tokens is [Token(kind=FloatLit, ..)]
+    _ => false
+  }
+}
+
+///|
+fn is_byte_lit_token(tok : @elab.TokenTree) -> Bool {
+  match tok {
+    Token(kind=Punct | Other, text~, ..) =>
+      text.length() >= 4 && text.has_prefix("b'") && text.has_suffix("'")
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` if `key_toks` matches the syntactic shape of a map arm key
+/// (literal, signed number, wildcard `_`, uppercase/qualified path, or
+/// lowercase identifier so scalar-key validation can emit its dedicated error).
+fn is_plausible_arm_key(key_toks : Array[@elab.TokenTree]) -> Bool {
+  let toks = unwrap_outer_parens(key_toks)
+  match toks {
+    [
+      Token(
+        kind=StringLit
+        | IntLit
+        | FloatLit
+        | CharLit
+        | BytesLit
+        | UpperIdent
+        | Ident,
+        ..
+      ),
+    ] => true
+    [Token(kind=Keyword, text="true" | "false" | "_", ..)] => true
+    [Token(kind=Punct, text="_", ..)] => true
+    [tok] if int_lit_token_text(tok) is Some(_) ||
+      is_float_lit_token(tok) ||
+      is_byte_lit_token(tok) => true
+    [Token(kind=Punct, text="-" | "+", ..), num_tok] if int_lit_token_text(
+      num_tok,
+    ) is Some(_) ||
+      is_float_lit_token(num_tok) => true
+    _ => is_valid_qualified_upper_path(toks)
+  }
+}
+
+///|
+/// Returns `true` if `key_toks` is a constant key that can never be an arrow
+/// lambda parameter (used to detect a missing RHS followed by a newline arm).
+fn is_non_lambda_param_arm_key(key_toks : Array[@elab.TokenTree]) -> Bool {
+  let toks = unwrap_outer_parens(key_toks)
+  match toks {
+    [
+      Token(
+        kind=StringLit
+        | IntLit
+        | FloatLit
+        | CharLit
+        | BytesLit
+        | UpperIdent,
+        ..
+      ),
+    ] => true
+    [Token(kind=Keyword, text="true" | "false", ..)] => true
+    [tok] if int_lit_token_text(tok) is Some(_) ||
+      is_float_lit_token(tok) ||
+      is_byte_lit_token(tok) => true
+    [Token(kind=Punct, text="-" | "+", ..), num_tok] if int_lit_token_text(
+      num_tok,
+    ) is Some(_) ||
+      is_float_lit_token(num_tok) => true
+    _ => is_valid_qualified_upper_path(toks)
+  }
+}
+
+///|
+/// Checks whether `tokens[start..]` begins a new map arm `<key> => ...` on a
+/// single line (before any newline, `,`, or `;`).
+fn starts_next_arm_on_line(
+  tokens : Array[@elab.TokenTree],
+  start : Int,
+  table_stx : @elab.Syntax,
+  require_non_param_key : Bool,
+) -> Bool {
+  let key_toks : Array[@elab.TokenTree] = []
+  let mut j = start
+  while j < tokens.length() {
+    if j > start &&
+      has_newline_between(table_stx, tokens[j - 1], tokens[j]) is Some(true) {
+      return false
+    }
+    match tokens[j] {
+      Token(kind=Punct, text="=>", ..) => {
+        if key_toks.is_empty() {
+          return false
+        }
+        return if require_non_param_key {
+          is_non_lambda_param_arm_key(key_toks)
+        } else {
+          is_plausible_arm_key(key_toks)
+        }
+      }
+      Token(kind=Punct, text="," | ";", ..) => return false
+      t => key_toks.push(t)
+    }
+    j = j + 1
+  }
+  false
+}
+
+///|
+fn slice_table_syntax(
+  table_stx : @elab.Syntax,
+  toks : Array[@elab.TokenTree],
+  kind : @elab.SyntaxKind,
+) -> @elab.Syntax {
+  let stx = @elab.Syntax::from_tokens(toks, kind~, scope=table_stx.scope)
+  if !table_stx.raw.is_empty() && !stx.span.is_empty() {
+    let base = table_stx.span.start
+    let rel_s = stx.span.start - base
+    let rel_e = stx.span.end - base
+    if rel_s >= 0 && rel_e > rel_s && rel_e <= table_stx.raw.length() {
+      let raw = table_stx.raw.clamped_view(start=rel_s, end=rel_e).to_owned()
+      return { ..stx, raw }
+    }
+  }
+  stx
+}
+
+///|
+/// Parses a brace table `{ key => value, ..., _ => default }` arm-by-arm into
+/// `(entries, default_stx)` with comma-, semicolon-, or newline-separated arms.
+/// Only the first `=>` of each arm splits key from value, so unparenthesized
+/// arrow-lambda values (e.g. `"inc" => x => x + 1`) stay intact in the RHS.
+fn parse_static_map_table(
+  ctx : @elab.TermCtx,
+  table_stx : @elab.Syntax,
+) -> (Array[(@elab.Syntax, @elab.Syntax)], @elab.Syntax) raise @elab.ElabFail {
+  guard table_stx.as_group(Brace) is Some(raw_inner) else {
+    ctx.fail(
+      "@phf.static_map! second argument must be a brace block `{ key => value, ..., _ => default }`",
+      span=table_stx.span,
+    )
+  }
+  let tokens : Array[@elab.TokenTree] = []
+  for t in raw_inner {
+    if !(t is Token(kind=DocComment, ..)) {
+      tokens.push(t)
+    }
+  }
+  if tokens.is_empty() {
+    ctx.fail(
+      "@phf.static_map!: missing fallback wildcard arm '_ => default'",
+      span=table_stx.span,
+    )
+  }
+  let pairs : Array[(@elab.Syntax, @elab.Syntax)] = []
+  let mut default_stx : @elab.Syntax? = None
+  let mut pos = 0
+  while pos < tokens.length() {
+    while pos < tokens.length() &&
+      tokens[pos] is Token(kind=Punct, text="," | ";", ..) {
+      pos = pos + 1
+    }
+    if pos >= tokens.length() {
+      break
+    }
+    // 1. Scan key tokens up to the first top-level `=>` of this arm.
+    let mut arrow = -1
+    let mut scan = pos
+    while scan < tokens.length() {
+      match tokens[scan] {
+        Token(kind=Punct, text="=>", ..) => {
+          arrow = scan
+          break
+        }
+        Token(kind=Punct, text="," | ";", ..) => break
+        _ => scan = scan + 1
+      }
+    }
+    if arrow < 0 {
+      ctx.fail(
+        "@phf.static_map!: expected 'key => value' arm inside `{ ... }`",
+        span=tokens[pos].span(),
+      )
+    }
+    if arrow == pos {
+      ctx.fail(
+        "@phf.static_map!: missing key pattern before '=>'",
+        span=tokens[arrow].span(),
+      )
+    }
+    let key_toks : Array[@elab.TokenTree] = []
+    for i in pos..<arrow {
+      key_toks.push(tokens[i])
+    }
+    // 2. Scan RHS expression tokens until a top-level `,` / `;` or a newline
+    //    followed by a new map arm `<key> => ...`.
+    let body_start = arrow + 1
+    let mut body_end = tokens.length()
+    let mut next_pos = tokens.length()
+    let mut i = body_start
+    while i < tokens.length() {
+      if tokens[i] is Token(kind=Punct, text="," | ";", ..) {
+        body_end = i
+        next_pos = i + 1
+        break
+      }
+      if has_newline_between(table_stx, tokens[i - 1], tokens[i]) is Some(true) {
+        if i == body_start {
+          if starts_next_arm_on_line(tokens, i, table_stx, true) {
+            body_end = i
+            next_pos = i
+            break
+          }
+        } else if can_end_expr(tokens[i - 1]) &&
+          starts_next_arm_on_line(tokens, i, table_stx, false) {
+          body_end = i
+          next_pos = i
+          break
+        }
+      }
+      i = i + 1
+    }
+    if body_start >= body_end {
+      ctx.fail(
+        "@phf.static_map!: missing value expression after '=>'",
+        span=tokens[arrow].span(),
+      )
+    }
+    let val_toks : Array[@elab.TokenTree] = []
+    for j in body_start..<body_end {
+      val_toks.push(tokens[j])
+    }
+    let k_stx = slice_table_syntax(table_stx, key_toks, Pattern)
+    let v_stx = slice_table_syntax(table_stx, val_toks, Expr)
+    if is_wildcard_key(k_stx) {
+      if default_stx is Some(_) {
+        ctx.fail(
+          "@phf.static_map!: duplicate fallback wildcard arm '_ => ...'",
+          span=k_stx.span,
+        )
+      }
+      default_stx = Some(v_stx)
+    } else {
+      pairs.push((k_stx, v_stx))
+    }
+    pos = next_pos
+  }
+  guard default_stx is Some(def_stx) else {
+    ctx.fail(
+      "@phf.static_map!: missing fallback wildcard arm '_ => default'",
+      span=table_stx.span,
+    )
+  }
+  (pairs, def_stx)
+}
+
+///|
+fn sort_ints_asc(xs : Array[Int]) -> Array[Int] {
+  let out = xs.copy()
+  for i in 1..<out.length() {
+    let key = out[i]
+    let mut j = i - 1
+    while j >= 0 && out[j] > key {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = key
+  }
+  out
+}
+
+///|
+fn is_valid_qualified_upper_path(toks : Array[@elab.TokenTree]) -> Bool {
+  if toks.is_empty() {
+    return false
+  }
+  let mut i = 0
+  if toks[0] is Token(kind=Punct, text="@", ..) {
+    i = 1
+    if i >= toks.length() {
+      return false
+    }
+    match toks[i] {
+      Token(kind=Ident | UpperIdent, ..) => i += 1
+      _ => return false
+    }
+    while i < toks.length() && toks[i] is Token(kind=Punct, text="/", ..) {
+      i += 1
+      if i >= toks.length() {
+        return false
+      }
+      match toks[i] {
+        Token(kind=Ident | UpperIdent, ..) => i += 1
+        _ => return false
+      }
+    }
+    if i >= toks.length() || !(toks[i] is Token(kind=Punct, text=".", ..)) {
+      return false
+    }
+    i += 1
+  } else if toks[0] is Token(kind=Punct, text=".", ..) {
+    return toks.length() == 2 && toks[1] is Token(kind=UpperIdent, ..)
+  }
+  if i >= toks.length() || !(toks[i] is Token(kind=UpperIdent, ..)) {
+    return false
+  }
+  i += 1
+  if i == toks.length() {
+    return true
+  }
+  i + 2 == toks.length() &&
+  toks[i] is Token(kind=Punct, text="::", ..) &&
+  toks[i + 1] is Token(kind=UpperIdent, ..)
+}
+
+///|
+fn parse_uint64_lit(raw : String) -> UInt64? {
+  let s = raw.trim().to_owned()
+  let mut len = s.length()
+  if len == 0 {
+    return None
+  }
+  while len > 0 {
+    let last = s.code_unit_at(len - 1).to_int()
+    if last == 0x4c || last == 0x55 {
+      len = len - 1
+    } else {
+      break
+    }
+  }
+  if len == 0 {
+    return None
+  }
+  let mut i = 0
+  let mut base : UInt64 = 10UL
+  if i + 1 < len && s.code_unit_at(i).to_int() == 0x30 {
+    let pfx = s.code_unit_at(i + 1).to_int()
+    if pfx == 0x78 || pfx == 0x58 {
+      base = 16UL
+      i = i + 2
+    } else if pfx == 0x62 || pfx == 0x42 {
+      base = 2UL
+      i = i + 2
+    } else if pfx == 0x6f || pfx == 0x4f {
+      base = 8UL
+      i = i + 2
+    }
+  }
+  let max_u64 : UInt64 = 0xffff_ffff_ffff_ffffUL
+  let mut acc : UInt64 = 0UL
+  let mut digits = 0
+  while i < len {
+    let cu = s.code_unit_at(i).to_int()
+    if cu == 0x5f {
+      i = i + 1
+      continue
+    }
+    let d_opt : Int? = if cu >= 0x30 && cu <= 0x39 {
+      Some(cu - 0x30)
+    } else if cu >= 0x61 && cu <= 0x66 {
+      Some(10 + (cu - 0x61))
+    } else if cu >= 0x41 && cu <= 0x46 {
+      Some(10 + (cu - 0x41))
+    } else {
+      None
+    }
+    guard d_opt is Some(d_int) && d_int.to_uint64() < base else { return None }
+    let d = d_int.to_uint64()
+    if acc > (max_u64 - d) / base {
+      return None
+    }
+    acc = acc * base + d
+    digits = digits + 1
+    i = i + 1
+  }
+  if digits == 0 {
+    None
+  } else {
+    Some(acc)
+  }
+}
+
+///|
+/// Validates that a scalar map key is a compile-time constant pattern (literal
+/// or nullary uppercase constructor/constant) and NEVER a lowercase identifier
+/// or wildcard `_` that would silently act as a catch-all pattern binder.
+fn validate_scalar_key_pattern(
+  ctx : @elab.TermCtx,
+  k_stx : @elab.Syntax,
+) -> Unit raise @elab.ElabFail {
+  let toks = unwrap_outer_parens(effective_tokens(k_stx))
+  if toks is [Token(kind=Punct, text="+", ..), ..] {
+    ctx.fail(
+      "@phf.static_map!: unary '+' is not valid in MoonBit match pattern key '\{k_stx.raw.trim()}'",
+      span=k_stx.span,
+    )
+  }
+  if k_stx.as_int_lit() is Some(_) || k_stx.as_bool_lit() is Some(_) {
+    return
+  }
+  let valid = match toks {
+    [Token(kind=IntLit | FloatLit | CharLit | BytesLit | UpperIdent, ..)] =>
+      true
+    [tok] if int_lit_token_text(tok) is Some(_) ||
+      is_float_lit_token(tok) ||
+      is_byte_lit_token(tok) => true
+    [Token(kind=Punct, text="-", ..), num_tok] if int_lit_token_text(num_tok)
+      is Some(_) ||
+      is_float_lit_token(num_tok) => true
+    [Token(kind=Ident, text=name, ..)] =>
+      ctx.fail(
+        "@phf.static_map!: scalar key '\{name}' is a lowercase identifier, which would act as a catch-all match pattern binding; use a literal or UpperCase constant/enum variant instead",
+        span=k_stx.span,
+      )
+    [Token(kind=Keyword | Punct, text="_", ..)] =>
+      ctx.fail(
+        "@phf.static_map!: wildcard '_' is reserved for the fallback arm '_ => default'",
+        span=k_stx.span,
+      )
+    _ => is_valid_qualified_upper_path(toks)
+  }
+  if !valid {
+    ctx.fail(
+      "@phf.static_map!: scalar key '\{k_stx.raw.trim()}' must be a literal or nullary uppercase constant/constructor pattern",
+      span=k_stx.span,
+    )
+  }
+}
+
+///|
+fn normalize_scalar_key(stx : @elab.Syntax) -> String {
+  match stx.as_int_lit() {
+    Some(n) => "int:\{n}"
+    None =>
+      match stx.as_bool_lit() {
+        Some(b) => "bool:\{b}"
+        None => {
+          let toks = unwrap_outer_parens(effective_tokens(stx))
+          match toks {
+            [tok] if int_lit_token_text(tok) is Some(text) =>
+              match @elab.parse_int64_lit(text) {
+                Some(n) => "int:\{n}"
+                None =>
+                  match parse_uint64_lit(text) {
+                    Some(u) => "uint64:\{u}"
+                    None => "tok:\{text}"
+                  }
+              }
+            [Token(kind=Punct, text="-", ..), num_tok] if int_lit_token_text(
+              num_tok,
+            ) is Some(text) =>
+              match @elab.parse_int64_lit("-\{text}") {
+                Some(n) => "int:\{n}"
+                None => "tok:-\{text}"
+              }
+            _ =>
+              if toks.is_empty() {
+                "raw:\{stx.raw.trim()}"
+              } else {
+                let buf = StringBuilder()
+                for tok in toks {
+                  buf.write_string(tok.to_source())
+                }
+                "tok:\{buf.to_string()}"
+              }
+          }
+        }
+      }
+  }
+}
+
+///|
+priv struct StringMapEntry {
+  index : Int
+  key : String
+  val : @elab.ElabExpr
+}
+
+///|
+/// Builds an optimal `code_unit_at(k)` decision tree for a single length bucket,
+/// returning the matched entry index (`0..<n`) or `-1` on miss.
+fn build_string_bucket_tree(
+  entries : Array[StringMapEntry],
+  key_len : Int,
+  checked : Array[Bool],
+  key_var : @elab.Ident,
+) -> @elab.Quote {
+  if entries.length() == 1 {
+    let e = entries[0]
+    let hit_idx = e.index
+    let mut unchecked_count : Int = 0
+    let mut only_unchecked : Int = -1
+    for pos in 0..<key_len {
+      if !checked[pos] {
+        unchecked_count = unchecked_count + 1
+        only_unchecked = pos
+      }
+    }
+    if unchecked_count == 0 {
+      return @graft.quote! { $hit_idx }
+    }
+    if unchecked_count == 1 {
+      let cu : Int = e.key.code_unit_at(only_unchecked).to_int()
+      return @graft.quote! {
+        if $key_var.code_unit_at($only_unchecked).to_int() == $cu {
+          $hit_idx
+        } else {
+          -1
+        }
+      }
+    }
+    let key_lit = @elab.Lit::str(e.key)
+    return @graft.quote! { if $key_var == $key_lit { $hit_idx } else { -1 } }
+  }
+  let mut best_idx : Int = -1
+  let mut best_max_bucket : Int = entries.length() + 1
+  let mut best_distinct : Int = -1
+  for pos in 0..<key_len {
+    if checked[pos] {
+      continue
+    }
+    let counts : Map[Int, Int] = Map([])
+    let mut distinct : Int = 0
+    let mut max_b : Int = 0
+    for e in entries {
+      let cu = e.key.code_unit_at(pos).to_int()
+      let next_c = match counts.get(cu) {
+        Some(c) => c + 1
+        None => {
+          distinct = distinct + 1
+          1
+        }
+      }
+      counts[cu] = next_c
+      if next_c > max_b {
+        max_b = next_c
+      }
+    }
+    if distinct <= 1 {
+      continue
+    }
+    if max_b < best_max_bucket ||
+      (max_b == best_max_bucket && distinct > best_distinct) {
+      best_idx = pos
+      best_max_bucket = max_b
+      best_distinct = distinct
+    }
+  }
+  if best_idx < 0 {
+    let e = entries[0]
+    let hit_idx = e.index
+    let key_lit = @elab.Lit::str(e.key)
+    return @graft.quote! { if $key_var == $key_lit { $hit_idx } else { -1 } }
+  }
+  let buckets : Map[Int, Array[StringMapEntry]] = Map([])
+  let cu_keys : Array[Int] = []
+  for e in entries {
+    let cu = e.key.code_unit_at(best_idx).to_int()
+    match buckets.get(cu) {
+      Some(arr) => arr.push(e)
+      None => {
+        buckets[cu] = [e]
+        cu_keys.push(cu)
+      }
+    }
+  }
+  let sorted_cus = sort_ints_asc(cu_keys)
+  let next_checked = checked.copy()
+  next_checked[best_idx] = true
+  let arms : Array[@elab.Quote] = []
+  for cu in sorted_cus {
+    let sub_entries = buckets.get(cu).unwrap_or([])
+    let sub_q = build_string_bucket_tree(
+      sub_entries,
+      key_len,
+      next_checked,
+      key_var,
+    )
+    arms.push(@graft.quote! { $cu => $sub_q })
+  }
+  @graft.quote! {
+    match $key_var.code_unit_at($best_idx).to_int() {
+      $*(arms, "\n")
+      _ => -1
+    }
+  }
+}
+
+///|
+fn chd_seed_triple(seed : UInt) -> (UInt, UInt, UInt) {
+  (
+    seed ^ 0x811c9dc5U,
+    (seed * 0x9e3779b1U) ^ 0x9e3779b9U,
+    (seed * 0x85ebca6bU) ^ 0xc2b2ae35U,
+  )
+}
+
+///|
+fn chd_hash_string(s : String, seed : UInt) -> (UInt, UInt, UInt) {
+  let (s1, s2, s3) = chd_seed_triple(seed)
+  let mut h1 : UInt = s1
+  let mut h2 : UInt = s2
+  let mut h3 : UInt = s3
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i).to_int().reinterpret_as_uint()
+    h1 = (h1 ^ c) * 0x01000193U
+    h2 = (h2 ^ (c + 0x9e3779b9U)) * 0x85ebca6bU
+    h3 = (h3 ^ (c * 0xc2b2ae35U)) * 0x27d4eb2fU
+  }
+  h1 = h1 ^ (h1 >> 16)
+  h2 = h2 ^ (h2 >> 16)
+  h3 = (h3 ^ (h3 >> 16)) | 1U
+  (h1, h2, h3)
+}
+
+///|
+priv struct ChdTable {
+  seed : UInt
+  num_buckets : Int
+  disps : Array[Int]
+  slot_to_entry : Array[Int]
+}
+
+///|
+/// Builds a deterministic compile-time CHD (Compress, Hash, Displace) minimal
+/// perfect hash table for `entries`:
+/// - Buckets keys by `h1(key, seed) % num_buckets`
+/// - Sorts non-empty buckets descending by size
+/// - Finds smallest displacement `d >= 0` for multi-key buckets placing all
+///   bucket keys without collision into `table_size = entries.length()` slots
+///   via `(h2(key, seed) + d * h3(key, seed)) % table_size`
+/// - Directly assigns negative encoded slots `-(free_slot + 1)` to singleton
+///   buckets for guaranteed O(1) collision-free placement
+/// - Retries with incremented seed if a multi-key bucket exhausts `max_d`.
+fn build_chd_table(entries : Array[StringMapEntry]) -> ChdTable? {
+  let n = entries.length()
+  let num_buckets = if n <= 2 { 1 } else { (n + 1) / 2 }
+  let n_u = n.reinterpret_as_uint()
+  let nb_u = num_buckets.reinterpret_as_uint()
+  let max_d_raw = n * 4
+  let max_d = if max_d_raw < 256 {
+    256
+  } else if max_d_raw > 4096 {
+    4096
+  } else {
+    max_d_raw
+  }
+  for seed_i in 0..<256 {
+    let seed = seed_i.reinterpret_as_uint()
+    let buckets : Array[Array[(Int, UInt, UInt)]] = Array::makei(
+      num_buckets,
+      fn(_) { [] },
+    )
+    for i, e in entries {
+      let (h1, h2, h3) = chd_hash_string(e.key, seed)
+      let b = (h1 % nb_u).reinterpret_as_int()
+      buckets[b].push((i, h2, h3))
+    }
+    // Collect non-empty buckets and sort descending by bucket size.
+    let order : Array[Int] = []
+    for b in 0..<num_buckets {
+      if !buckets[b].is_empty() {
+        order.push(b)
+      }
+    }
+    for i in 1..<order.length() {
+      let b_key = order[i]
+      let sz = buckets[b_key].length()
+      let mut j = i - 1
+      while j >= 0 && buckets[order[j]].length() < sz {
+        order[j + 1] = order[j]
+        j = j - 1
+      }
+      order[j + 1] = b_key
+    }
+    let occupied : Array[Bool] = Array::make(n, false)
+    let slot_to_entry : Array[Int] = Array::make(n, -1)
+    let disps : Array[Int] = Array::make(num_buckets, 0)
+    let mut seed_ok = true
+    let mut free_ptr = 0
+    for b in order {
+      let bkt = buckets[b]
+      if bkt.length() == 1 {
+        while free_ptr < n && occupied[free_ptr] {
+          free_ptr = free_ptr + 1
+        }
+        if free_ptr >= n {
+          seed_ok = false
+          break
+        }
+        occupied[free_ptr] = true
+        slot_to_entry[free_ptr] = bkt[0].0
+        disps[b] = -(free_ptr + 1)
+        free_ptr = free_ptr + 1
+      } else {
+        let mut found_d = -1
+        let trial_slots : Array[Int] = []
+        for d in 0..<max_d {
+          let d_u = d.reinterpret_as_uint()
+          trial_slots.clear()
+          let mut ok = true
+          for item in bkt {
+            let slot = ((item.1 + d_u * item.2) % n_u).reinterpret_as_int()
+            if occupied[slot] || trial_slots.contains(slot) {
+              ok = false
+              break
+            }
+            trial_slots.push(slot)
+          }
+          if ok {
+            found_d = d
+            for k, item in bkt {
+              let slot = trial_slots[k]
+              occupied[slot] = true
+              slot_to_entry[slot] = item.0
+            }
+            disps[b] = d
+            break
+          }
+        }
+        if found_d < 0 {
+          seed_ok = false
+          break
+        }
+      }
+    }
+    if seed_ok {
+      return Some({ seed, num_buckets, disps, slot_to_entry })
+    }
+  }
+  None
+}
+
+///|
+fn emit_chd_lookup_quote(
+  chd : ChdTable,
+  entries : Array[StringMapEntry],
+  key_elab : @elab.ElabExpr,
+  def_elab : @elab.ElabExpr,
+  scope : @elab.ScopeId,
+) -> @elab.Quote {
+  let n = entries.length()
+  let slot_keys : Array[String] = []
+  let val_arms : Array[@elab.Quote] = []
+  for slot in 0..<n {
+    let e = entries[chd.slot_to_entry[slot]]
+    slot_keys.push(e.key)
+    let val_e = e.val
+    val_arms.push(@graft.quote! { $slot => $val_e })
+  }
+  let disps_q = @elab.Lit::readonly_array_int(chd.disps)
+  let keys_q = @elab.Lit::readonly_array_str(slot_keys)
+  let (s1, s2, s3) = chd_seed_triple(chd.seed)
+  let s1_lit = @elab.Lit::uint(s1)
+  let s2_lit = @elab.Lit::uint(s2)
+  let s3_lit = @elab.Lit::uint(s3)
+  let nb_lit = @elab.Lit::uint(chd.num_buckets.reinterpret_as_uint())
+  let n_lit = @elab.Lit::uint(n.reinterpret_as_uint())
+
+  let key_var = @elab.Ident::hygienic("__phf_k", scope)
+  let disps_var = @elab.Ident::hygienic("__phf_disps", scope)
+  let keys_var = @elab.Ident::hygienic("__phf_keys", scope)
+  let h1_var = @elab.Ident::hygienic("__phf_h1", scope)
+  let h2_var = @elab.Ident::hygienic("__phf_h2", scope)
+  let h3_var = @elab.Ident::hygienic("__phf_h3", scope)
+  let i_var = @elab.Ident::hygienic("__phf_i", scope)
+  let c_var = @elab.Ident::hygienic("__phf_c", scope)
+  let b_var = @elab.Ident::hygienic("__phf_b", scope)
+  let d_var = @elab.Ident::hygienic("__phf_d", scope)
+  let slot_var = @elab.Ident::hygienic("__phf_slot", scope)
+  let hit_var = @elab.Ident::hygienic("__phf_hit", scope)
+
+  @graft.quote! {
+    {
+      let $key_var : String = $key_elab
+      let $disps_var = $disps_q
+      let $keys_var = $keys_q
+      let mut $h1_var : UInt = $s1_lit
+      let mut $h2_var : UInt = $s2_lit
+      let mut $h3_var : UInt = $s3_lit
+      for $i_var in 0..<$key_var.length() {
+        let $c_var = $key_var.code_unit_at($i_var).to_int().reinterpret_as_uint()
+        $h1_var = ($h1_var ^ $c_var) * 0x01000193U
+        $h2_var = ($h2_var ^ ($c_var + 0x9e3779b9U)) * 0x85ebca6bU
+        $h3_var = ($h3_var ^ ($c_var * 0xc2b2ae35U)) * 0x27d4eb2fU
+      }
+      $h1_var = $h1_var ^ ($h1_var >> 16)
+      $h2_var = $h2_var ^ ($h2_var >> 16)
+      $h3_var = ($h3_var ^ ($h3_var >> 16)) | 1U
+      let $b_var = ($h1_var % $nb_lit).reinterpret_as_int()
+      let $d_var = $disps_var[$b_var]
+      let $slot_var = if $d_var < 0 {
+        -($d_var + 1)
+      } else {
+        (($h2_var + $d_var.reinterpret_as_uint() * $h3_var) % $n_lit).reinterpret_as_int()
+      }
+      let $hit_var = if $keys_var[$slot_var] == $key_var { $slot_var } else { -1 }
+      match $hit_var {
+        $*(val_arms, "\n")
+        _ => $def_elab
+      }
+    }
+  }
+}
+
+///|
+/// Compiles a static lookup table:
+/// `@phf.static_map!(key, { k0 => v0, ..., _ => default })`
+/// (or piped `key |> @phf.static_map!({ k0 => v0, ..., _ => default })`).
+///
+/// Strategy selection:
+/// - String keys (`< 16` entries): zero-allocation length-grouped + optimal
+///   `code_unit_at(k)` decision tree.
+/// - String keys (`>= 16` entries): compile-time CHD (Compress, Hash, Displace)
+///   minimal perfect hash table using static `ReadOnlyArray[Int]` displacement
+///   and `ReadOnlyArray[String]` key tables with zero per-call heap allocation.
+/// - Scalar constant keys: validated direct `match`.
+#graft.term_elab("static_map")
+pub fn elab_static_map(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  let span = site.span()
+  let args = match site {
+    Expr(args~, ..) => args
+    Tag(..) =>
+      ctx.fail("@phf.static_map! must be invoked with parentheses", span~)
+  }
+  if args.length() != 2 {
+    ctx.fail(
+      "@phf.static_map! expects 2 arguments: (key, { k => v, ..., _ => default }), got \{args.length()}",
+      span~,
+    )
+  }
+  let key_stx = args[0]
+  let table_stx = args[1]
+  let expected_ret = ctx.expected_ty()
+  let (raw_pairs, default_stx) = parse_static_map_table(ctx, table_stx)
+  if raw_pairs.is_empty() {
+    let key_elab = ctx.elab_expr(key_stx)
+    let def_elab = ctx.elab_expr(default_stx, expected?=expected_ret)
+    let ret_ty = match expected_ret {
+      Some(t) => Some(t)
+      None => Some(ctx.zonk(def_elab.ty))
+    }
+    let quote = @graft.quote! {
+      {
+        let _ = $key_elab
+        $def_elab
+      }
+    }
+    return @elab.TermOut::quote(
+      quote,
+      ty?=ret_ty.map(fn(t) { ctx.zonk(t) }),
+      detail="static_map(0 entries)",
+    )
+  }
+  let str_raw_entries : Array[(String, @elab.Syntax)] = []
+  let mut saw_string = false
+  let mut saw_scalar = false
+  let seen_raw : Map[String, Bool] = Map([])
+  let seen_str : Map[String, Bool] = Map([])
+  for p in raw_pairs {
+    let (k_stx, v_stx) = p
+    match k_stx.as_str_lit() {
+      Some(s_key) => {
+        if saw_scalar {
+          ctx.fail(
+            "@phf.static_map!: cannot mix string key \{k_stx.raw.trim()} with non-string scalar keys",
+            span=k_stx.span,
+          )
+        }
+        saw_string = true
+        if seen_str.contains(s_key) {
+          ctx.fail(
+            "@phf.static_map!: duplicate key \{k_stx.raw.trim()}",
+            span=k_stx.span,
+          )
+        }
+        seen_str[s_key] = true
+        str_raw_entries.push((s_key, v_stx))
+      }
+      None => {
+        if saw_string {
+          ctx.fail(
+            "@phf.static_map!: cannot mix non-string scalar key '\{k_stx.raw.trim()}' with string keys",
+            span=k_stx.span,
+          )
+        }
+        saw_scalar = true
+        validate_scalar_key_pattern(ctx, k_stx)
+        let k_norm = normalize_scalar_key(k_stx)
+        if seen_raw.contains(k_norm) {
+          ctx.fail(
+            "@phf.static_map!: duplicate key \{k_stx.raw.trim()}",
+            span=k_stx.span,
+          )
+        }
+        seen_raw[k_norm] = true
+      }
+    }
+  }
+  if saw_scalar {
+    let key_elab = ctx.elab_expr(key_stx)
+    let mut inferred_ret = expected_ret
+    let arms : Array[@elab.Quote] = []
+    for p in raw_pairs {
+      let val_elab = ctx.elab_expr(p.1, expected?=inferred_ret)
+      if inferred_ret is None {
+        inferred_ret = Some(ctx.zonk(val_elab.ty))
+      }
+      let k_stx = p.0
+      arms.push(@graft.quote! { $k_stx => $val_elab })
+    }
+    let def_elab = ctx.elab_expr(default_stx, expected?=inferred_ret)
+    if inferred_ret is None {
+      inferred_ret = Some(ctx.zonk(def_elab.ty))
+    }
+    let quote = @graft.quote! {
+      match ($key_elab) {
+        $*(arms, "\n")
+        _ => $def_elab
+      }
+    }
+    return @elab.TermOut::quote(
+      quote,
+      ty?=inferred_ret.map(fn(t) { ctx.zonk(t) }),
+      detail="static_map(\{raw_pairs.length()} scalar entries)",
+    )
+  }
+  let key_elab = ctx.elab_expr(key_stx, expected=Prim(String))
+  let mut inferred_ret = expected_ret
+  let str_entries : Array[StringMapEntry] = []
+  for idx, entry in str_raw_entries {
+    let val_elab = ctx.elab_expr(entry.1, expected?=inferred_ret)
+    if inferred_ret is None {
+      inferred_ret = Some(ctx.zonk(val_elab.ty))
+    }
+    str_entries.push({ index: idx, key: entry.0, val: val_elab })
+  }
+  // Always elaborate default_stx so ill-typed defaults are caught at compile time.
+  let def_elab = ctx.elab_expr(default_stx, expected?=inferred_ret)
+  if inferred_ret is None {
+    inferred_ret = Some(ctx.zonk(def_elab.ty))
+  }
+  let scope = ctx.fresh_scope()
+
+  // Larger string tables (>= 16 keys) use compile-time CHD perfect hashing with
+  // static ReadOnlyArray tables (zero per-call heap allocation).
+  if str_entries.length() >= CHD_THRESHOLD {
+    if build_chd_table(str_entries) is Some(chd) {
+      let quote = emit_chd_lookup_quote(chd, str_entries, key_elab, def_elab, scope)
+      return @elab.TermOut::quote(
+        quote,
+        ty?=inferred_ret.map(fn(t) { ctx.zonk(t) }),
+        detail="static_map(\{str_entries.length()} string entries, chd \{chd.num_buckets} buckets)",
+      )
+    }
+  }
+
+  // Small string tables (< 16 keys, or CHD fallback): length-grouped optimal
+  // `code_unit_at(k)` decision tree returning slot index, dispatching values lazily.
+  let by_len : Map[Int, Array[StringMapEntry]] = Map([])
+  let lengths : Array[Int] = []
+  for e in str_entries {
+    let l = e.key.length()
+    match by_len.get(l) {
+      Some(arr) => arr.push(e)
+      None => {
+        by_len[l] = [e]
+        lengths.push(l)
+      }
+    }
+  }
+  let sorted_lens = sort_ints_asc(lengths)
+  let key_var = @elab.Ident::hygienic("__sm_k", scope)
+  let slot_var = @elab.Ident::hygienic("__sm_slot", scope)
+  let len_arms : Array[@elab.Quote] = []
+  for l in sorted_lens {
+    let bucket = by_len.get(l).unwrap_or([])
+    let checked : Array[Bool] = Array::make(l, false)
+    let tree_q = build_string_bucket_tree(bucket, l, checked, key_var)
+    len_arms.push(@graft.quote! { $l => $tree_q })
+  }
+  let val_arms : Array[@elab.Quote] = []
+  for e in str_entries {
+    let idx = e.index
+    let val_e = e.val
+    val_arms.push(@graft.quote! { $idx => $val_e })
+  }
+  let quote = @graft.quote! {
+    {
+      let $key_var : String = $key_elab
+      let $slot_var : Int = match $key_var.length() {
+        $*(len_arms, "\n")
+        _ => -1
+      }
+      match $slot_var {
+        $*(val_arms, "\n")
+        _ => $def_elab
+      }
+    }
+  }
+  @elab.TermOut::quote(
+    quote,
+    ty?=inferred_ret.map(fn(t) { ctx.zonk(t) }),
+    detail="static_map(\{str_entries.length()} string entries, \{sorted_lens.length()} length buckets)",
+  )
+}
+
+///|
+/// Alias entry point `@phf.phf!(key, { k0 => v0, ..., _ => default })`.
+#graft.term_elab("phf")
+pub fn elab_phf(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  elab_static_map(ctx, site)
+}

@@ -1,0 +1,621 @@
+///|
+fn is_ascii_upper_cu(cu : Int) -> Bool {
+  cu >= 0x41 && cu <= 0x5a
+}
+
+///|
+fn is_ascii_lower_cu(cu : Int) -> Bool {
+  cu >= 0x61 && cu <= 0x7a
+}
+
+///|
+fn is_ascii_digit_cu(cu : Int) -> Bool {
+  cu >= 0x30 && cu <= 0x39
+}
+
+///|
+fn single_char_of(s : String) -> Char? {
+  let mut count = 0
+  let mut found = '\u{0}'
+  for ch in s {
+    count = count + 1
+    if count > 1 {
+      return None
+    }
+    found = ch
+  }
+  if count == 1 {
+    Some(found)
+  } else {
+    None
+  }
+}
+
+///|
+fn variant_to_snake(name : String) -> String {
+  let len = name.length()
+  let buf = StringBuilder()
+  let mut prev_is_sep = true
+  let mut i = 0
+  while i < len {
+    let cu = name.code_unit_at(i).to_int()
+    if cu == 0x5f {
+      if !prev_is_sep {
+        buf.write_char('_')
+        prev_is_sep = true
+      }
+      i += 1
+      continue
+    }
+    if is_ascii_upper_cu(cu) {
+      let prev_lower_or_digit = i > 0 &&
+        (
+          is_ascii_lower_cu(name.code_unit_at(i - 1).to_int()) ||
+          is_ascii_digit_cu(name.code_unit_at(i - 1).to_int())
+        )
+      let next_is_lower = i + 1 < len &&
+        is_ascii_lower_cu(name.code_unit_at(i + 1).to_int())
+      let prev_is_upper = i > 0 &&
+        is_ascii_upper_cu(name.code_unit_at(i - 1).to_int())
+      if !prev_is_sep && (prev_lower_or_digit || (prev_is_upper && next_is_lower)) {
+        buf.write_char('_')
+      }
+      buf.write_char((cu + 32).unsafe_to_char())
+      prev_is_sep = false
+      i += 1
+    } else {
+      i = @elab.write_utf16_scalar(buf, name, i)
+      prev_is_sep = false
+    }
+  }
+  let res = buf.to_string()
+  if res.is_empty() { "variant" } else { res }
+}
+
+///|
+fn is_all_ascii_digits(s : String) -> Bool {
+  if s.is_empty() {
+    return false
+  }
+  for i in 0..<s.length() {
+    if !is_ascii_digit_cu(s.code_unit_at(i).to_int()) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn parse_nonneg_decimal(s : String) -> Int? {
+  if s.is_empty() {
+    return None
+  }
+  let mut acc : Int = 0
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if !is_ascii_digit_cu(cu) {
+      return None
+    }
+    let d = cu - 0x30
+    if acc > (2147483647 - d) / 10 {
+      return None
+    }
+    acc = acc * 10 + d
+  }
+  Some(acc)
+}
+
+///|
+priv enum MsgPart {
+  LitText(String)
+  FieldRef(Int)
+}
+
+///|
+fn parse_msg_template(
+  ctx : @elab.DeclCtx,
+  variant : @elab.VariantView,
+  binders : Array[@elab.VariantFieldBinder],
+  tmpl : String,
+  span : @elab.Span,
+) -> Array[MsgPart] raise @elab.ElabFail {
+  let parts : Array[MsgPart] = []
+  let lit_buf = StringBuilder()
+  let flush_lit = fn() {
+    let s = lit_buf.to_string()
+    if !s.is_empty() {
+      parts.push(LitText(s))
+      lit_buf.reset()
+    }
+  }
+  let len = tmpl.length()
+  let mut i : Int = 0
+  let mut auto_idx : Int = 0
+  while i < len {
+    let cu = tmpl.code_unit_at(i).to_int()
+    if cu == 0x7b {
+      if i + 1 < len && tmpl.code_unit_at(i + 1).to_int() == 0x7b {
+        lit_buf.write_char('{')
+        i += 2
+        continue
+      }
+      let start = i + 1
+      let mut j = start
+      while j < len && tmpl.code_unit_at(j).to_int() != 0x7d {
+        if tmpl.code_unit_at(j).to_int() == 0x7b {
+          ctx.fail(
+            "#@error_enum.error_enum: nested '{' inside #@error_enum.msg template for variant '\{variant.name}'",
+            span~,
+          )
+        }
+        j += 1
+      }
+      if j >= len {
+        ctx.fail(
+          "#@error_enum.error_enum: unclosed '{' in #@error_enum.msg template for variant '\{variant.name}'",
+          span~,
+        )
+      }
+      flush_lit()
+      let key = tmpl.clamped_view(start~, end=j).to_owned().trim().to_owned()
+      let target_idx : Int = if key.is_empty() {
+        if auto_idx >= binders.length() {
+          ctx.fail(
+            "#@error_enum.error_enum: #@error_enum.msg placeholder {} out of bounds for variant '\{variant.name}' (has \{binders.length()} field(s))",
+            span~,
+          )
+        }
+        let idx = auto_idx
+        auto_idx += 1
+        idx
+      } else if is_all_ascii_digits(key) {
+        match parse_nonneg_decimal(key) {
+          Some(idx) if idx < binders.length() => idx
+          _ =>
+            ctx.fail(
+              "#@error_enum.error_enum: #@error_enum.msg placeholder {\{key}} out of bounds for variant '\{variant.name}' (has \{binders.length()} field(s))",
+              span~,
+            )
+        }
+      } else {
+        let mut found : Int = -1
+        for bi, b in binders {
+          if b.label is Some(lbl) && lbl == key {
+            found = bi
+            break
+          }
+        }
+        if found < 0 {
+          ctx.fail(
+            "#@error_enum.error_enum: #@error_enum.msg references unknown field '\{key}' on variant '\{variant.name}'",
+            span~,
+          )
+        }
+        found
+      }
+      parts.push(FieldRef(target_idx))
+      i = j + 1
+    } else if cu == 0x7d {
+      if i + 1 < len && tmpl.code_unit_at(i + 1).to_int() == 0x7d {
+        lit_buf.write_char('}')
+        i += 2
+        continue
+      }
+      ctx.fail(
+        "#@error_enum.error_enum: unmatched '}' in #@error_enum.msg template for variant '\{variant.name}' (escape as '}}')",
+        span~,
+      )
+    } else {
+      i = @elab.write_utf16_scalar(lit_buf, tmpl, i)
+    }
+  }
+  flush_lit()
+  parts
+}
+
+///|
+fn write_field_to_logger(b : @elab.VariantFieldBinder) -> @elab.Quote {
+  let id = b.binder
+  match b.ty {
+    Prim(String) => @graft.quote! { logger.write_string($id) }
+    _ => @graft.quote! { Show::output($id, logger) }
+  }
+}
+
+///|
+fn is_error_payload_scalar(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(
+      Unit
+      | Bool
+      | Byte
+      | Char
+      | Int16
+      | UInt16
+      | Int
+      | UInt
+      | Int64
+      | UInt64
+      | Float
+      | Double
+    ) => true
+    _ => false
+  }
+}
+
+///|
+fn write_lit_to_logger(s : String) -> @elab.Quote {
+  match single_char_of(s) {
+    Some(ch) => {
+      let ch_lit = @elab.Lit::char(ch)
+      @graft.quote! { logger.write_char($ch_lit) }
+    }
+    None => {
+      let lit = @elab.Lit::str(s)
+      @graft.quote! { logger.write_string($lit) }
+    }
+  }
+}
+
+///|
+fn find_unique_msg_attr(
+  ctx : @elab.DeclCtx,
+  variant : @elab.VariantView,
+) -> @elab.AttrView? raise @elab.ElabFail {
+  let mut found : @elab.AttrView? = None
+  for a in variant.attrs {
+    if a.name == "msg" {
+      if found is Some(_) {
+        ctx.fail(
+          "#@error_enum.error_enum: duplicate #@error_enum.msg(...) attribute on variant '\{variant.name}'",
+          span=a.span,
+        )
+      }
+      found = Some(a)
+    }
+  }
+  found
+}
+
+///|
+fn build_variant_show_pat(
+  variant : @elab.VariantView,
+  binders : Array[@elab.VariantFieldBinder],
+  used : Array[Bool],
+) -> @elab.Quote {
+  let ctor_id = @elab.Ident::raw(variant.name, span=variant.span)
+  if binders.is_empty() {
+    return @graft.quote! { $ctor_id }
+  }
+  let pat_args : Array[@elab.Quote] = []
+  for i, b in binders {
+    if used[i] {
+      let bid = b.binder
+      match b.label {
+        Some(lbl) => {
+          let lid = @elab.Ident::raw(lbl)
+          pat_args.push(@graft.quote! { $lid=$bid })
+        }
+        None => pat_args.push(@graft.quote! { $bid })
+      }
+    } else {
+      match b.label {
+        Some(lbl) => {
+          let lid = @elab.Ident::raw(lbl)
+          pat_args.push(@graft.quote! { $lid=_ })
+        }
+        None => pat_args.push(@elab.Quote::{ nodes: [Tokens("_")] })
+      }
+    }
+  }
+  @graft.quote! { $ctor_id($*(pat_args, ", ")) }
+}
+
+///|
+fn build_show_arm_body(
+  ctx : @elab.DeclCtx,
+  variant : @elab.VariantView,
+  binders : Array[@elab.VariantFieldBinder],
+) -> (@elab.Quote, Array[Bool]) raise @elab.ElabFail {
+  let stmts : Array[@elab.Quote] = []
+  let used : Array[Bool] = Array::make(binders.length(), false)
+  match find_unique_msg_attr(ctx, variant) {
+    Some(attr) => {
+      guard attr.args.as_str_lit() is Some(tmpl) else {
+        ctx.fail(
+          "#@error_enum.error_enum: #@error_enum.msg(...) expects a string literal template on variant '\{variant.name}'",
+          span=attr.span,
+        )
+      }
+      let parts = parse_msg_template(ctx, variant, binders, tmpl, attr.span)
+      if parts.is_empty() {
+        stmts.push(@graft.quote! { () })
+      } else {
+        for part in parts {
+          match part {
+            LitText(s) => stmts.push(write_lit_to_logger(s))
+            FieldRef(idx) => {
+              used[idx] = true
+              stmts.push(write_field_to_logger(binders[idx]))
+            }
+          }
+        }
+      }
+    }
+    None =>
+      if binders.is_empty() {
+        stmts.push(write_lit_to_logger(variant.name))
+      } else if binders.length() == 1 && binders[0].label is None {
+        used[0] = true
+        let prefix_lit = @elab.Lit::str("\{variant.name}: ")
+        stmts.push(@graft.quote! { logger.write_string($prefix_lit) })
+        stmts.push(write_field_to_logger(binders[0]))
+      } else {
+        for i, b in binders {
+          used[i] = true
+          let pfx = if i == 0 {
+            match b.label {
+              Some(lbl) => "\{variant.name}(\{lbl}="
+              None => "\{variant.name}("
+            }
+          } else {
+            match b.label {
+              Some(lbl) => ", \{lbl}="
+              None => ", "
+            }
+          }
+          stmts.push(write_lit_to_logger(pfx))
+          stmts.push(write_field_to_logger(b))
+        }
+        stmts.push(@graft.quote! { logger.write_char(')') })
+      }
+  }
+  let body = if stmts.length() == 1 {
+    stmts[0]
+  } else {
+    @graft.quote! {
+      {
+        $*(stmts, "\n")
+      }
+    }
+  }
+  (body, used)
+}
+
+///|
+fn build_show_type_params(
+  decl : @elab.EnumView,
+  show_referenced : Array[String],
+) -> @elab.Quote {
+  if decl.type_params.is_empty() {
+    return @elab.Quote::empty()
+  }
+  let used : Array[String] = []
+  for tp in decl.type_params {
+    if show_referenced.contains(tp) {
+      used.push(tp)
+    }
+  }
+  if used.length() == decl.type_params.length() {
+    return @elab.Quote::type_params_with_bound(
+      decl.type_params,
+      @graft.quote! { Show },
+    )
+  }
+  let qb = @elab.QuoteBuilder::new()
+  qb.push_tokens("[")
+  for i, tp in decl.type_params {
+    if i > 0 {
+      qb.push_tokens(", ")
+    }
+    qb.push_ident(@elab.Ident::raw(tp))
+    if used.contains(tp) {
+      qb.push_tokens(" : Show")
+    }
+  }
+  qb.push_tokens("]")
+  qb.finish()
+}
+
+///|
+/// `thiserror`-style declaration elaborator for MoonBit 1.0 `suberror` enums.
+///
+/// Generates:
+/// - MoonBit 1.0 `impl Show for <Suberror> with fn output(self, logger)`
+/// - `pub extend <Suberror> with Show::{to_string}` for public suberrors
+/// - `<Suberror>::from_<snake_variant>(...)` constructor helpers.
+#graft.decl_elab("error_enum", helpers=["msg"])
+pub fn elab_error_enum(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let span = site.span()
+  let (decl, args_stx) = match site {
+    Attr(target=Enum(e), args~, ..) => (e, args)
+    Attr(..) =>
+      ctx.fail("#@error_enum.error_enum only applies to suberror enums", span~)
+    _ =>
+      ctx.fail(
+        "#@error_enum.error_enum must be used as a suberror attribute",
+        span~,
+      )
+  }
+  if !decl.is_error {
+    ctx.fail(
+      "#@error_enum.error_enum only applies to `suberror` declarations, not plain `enum` '\{decl.name}'",
+      span~,
+    )
+  }
+  if !args_stx.raw.trim().is_empty() {
+    ctx.fail(
+      "#@error_enum.error_enum does not accept arguments (use #@error_enum.msg(\"...\") on variants)",
+      span=args_stx.span,
+    )
+  }
+  if decl.variants.is_empty() {
+    ctx.fail(
+      "#@error_enum.error_enum requires at least one variant on '\{decl.name}'",
+      span~,
+    )
+  }
+
+  let is_pub = decl.vis.is_pub()
+  let self_ty = decl.self_ty_in(ctx.pkg_name())
+  let name_id = @elab.Ident::raw(decl.name, span=decl.span)
+  let fn_tps = @elab.Quote::type_params(decl.type_params)
+
+  let show_referenced : Array[String] = []
+  let arms : Array[@elab.Quote] = []
+  for v in decl.variants {
+    let sc = ctx.fresh_scope()
+    let binders = v.field_binders(prefix="__err_f", scope=sc)
+    let (body, used) = build_show_arm_body(ctx, v, binders)
+    for i, b in binders {
+      if used[i] {
+        for sk in b.ty.collect_skolems() {
+          if !show_referenced.contains(sk) {
+            show_referenced.push(sk)
+          }
+        }
+      }
+    }
+    let pat = build_variant_show_pat(v, binders, used)
+    arms.push(@graft.quote! { $pat => $body })
+  }
+  let impl_tps = build_show_type_params(decl, show_referenced)
+
+  let items : Array[@elab.Quote] = []
+  items.push(
+    if is_pub {
+      @graft.quote! {
+        pub impl$impl_tps Show for $self_ty with fn output(self, logger) {
+          match self {
+            $*(arms, "\n")
+          }
+        }
+      }
+    } else {
+      @graft.quote! {
+        impl$impl_tps Show for $self_ty with fn output(self, logger) {
+          match self {
+            $*(arms, "\n")
+          }
+        }
+      }
+    },
+  )
+  if is_pub {
+    items.push(@graft.quote! { pub extend $name_id with Show::{to_string} })
+  }
+
+  let seen_helpers : Map[String, String] = Map([])
+  let helper_names : Array[String] = []
+  for v in decl.variants {
+    let helper_name = "from_\{variant_to_snake(v.name)}"
+    if seen_helpers.get(helper_name) is Some(prev_variant) {
+      ctx.fail(
+        "#@error_enum.error_enum: variants '\{prev_variant}' and '\{v.name}' both generate helper '\{decl.name}::\{helper_name}'",
+        span=v.span,
+      )
+    }
+    seen_helpers[helper_name] = v.name
+    helper_names.push(helper_name)
+
+    let helper_id = @elab.Ident::raw(helper_name, span=v.span)
+    let ctor_id = @elab.Ident::raw(v.name, span=v.span)
+    let params : Array[@elab.Quote] = []
+    let ctor_args : Array[@elab.Quote] = []
+    let owned_params : Array[@elab.Quote] = []
+    if v.fields.length() == 1 && v.fields[0].label is None {
+      let err_id = @elab.Ident::raw("err")
+      let fty = v.fields[0].ty
+      params.push(@graft.quote! { $err_id : $fty })
+      ctor_args.push(@graft.quote! { $err_id })
+      if !is_error_payload_scalar(fty) {
+        owned_params.push(@graft.quote! { $err_id })
+      }
+    } else {
+      let used_labels : Map[String, Bool] = Map([])
+      for f in v.fields {
+        if f.label is Some(lbl) {
+          used_labels[lbl] = true
+        }
+      }
+      let mut pos_i : Int = 0
+      for f in v.fields {
+        let fty = f.ty
+        match f.label {
+          Some(lbl) => {
+            if lbl == "self" {
+              ctx.fail(
+                "#@error_enum.error_enum: variant '\{v.name}' cannot use reserved label 'self~' (conflicts with method receiver in generated helper '\{decl.name}::\{helper_name}')",
+                span=f.span,
+              )
+            }
+            let lid = @elab.Ident::raw(lbl)
+            params.push(@graft.quote! { $lid~ : $fty })
+            ctor_args.push(@graft.quote! { $lid~ })
+            if !is_error_payload_scalar(fty) {
+              owned_params.push(@graft.quote! { $lid })
+            }
+          }
+          None => {
+            let mut pname = "arg\{pos_i}"
+            while used_labels.contains(pname) {
+              pos_i += 1
+              pname = "arg\{pos_i}"
+            }
+            pos_i += 1
+            let pid = @elab.Ident::raw(pname)
+            params.push(@graft.quote! { $pid : $fty })
+            ctor_args.push(@graft.quote! { $pid })
+            if !is_error_payload_scalar(fty) {
+              owned_params.push(@graft.quote! { $pid })
+            }
+          }
+        }
+      }
+    }
+    let ctor_expr = if ctor_args.is_empty() {
+      @graft.quote! { $ctor_id }
+    } else {
+      @graft.quote! { $ctor_id($*(ctor_args, ", ")) }
+    }
+    let fn_attrs : Array[@elab.Quote] = [@graft.quote! { #inline }]
+    if !owned_params.is_empty() {
+      fn_attrs.push(@graft.quote! { #owned($*(owned_params, ", ")) })
+    }
+    if !is_pub {
+      fn_attrs.push(@graft.quote! { #warnings("-unused_value") })
+    }
+    items.push(
+      if is_pub {
+        @graft.quote! {
+          $*(fn_attrs, "\n")
+          pub fn$fn_tps $name_id::$helper_id($*(params, ", ")) -> $self_ty {
+            $ctor_expr
+          }
+        }
+      } else {
+        @graft.quote! {
+          $*(fn_attrs, "\n")
+          fn$fn_tps $name_id::$helper_id($*(params, ", ")) -> $self_ty {
+            $ctor_expr
+          }
+        }
+      },
+    )
+  }
+
+  let helpers_summary = helper_names.join(", ")
+  ctx.record_hover(
+    @elab.HoverTip::new(
+      span,
+      "**`#@error_enum.error_enum`** on `\{decl.name}` — generated `Show` and \{helper_names.length()} helper(s): `\{helpers_summary}`",
+    ),
+  )
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="error_enum(\{decl.variants.length()} variants)",
+  )
+}

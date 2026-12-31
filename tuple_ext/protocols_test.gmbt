@@ -1,0 +1,104 @@
+///|
+#derive(Eq, Debug)
+struct DebugTag {
+  code : Int
+  label : String
+}
+
+///|
+test "tuple_ext/protocols: eq_row, compare_row, hash_row, default_row, format_row, write_row, and debug_row/to_repr_row" {
+  let r1 = #(id = 1, name = "ada", score = 10)
+  let r2 = #(id = 1, name = "ada", score = 10)
+  let r3 = #(id = 1, name = "ada", score = 20)
+  let r4 = #(id = 1, name = "bob", score = 0)
+
+  assert_eq(@tuple_ext.eq_row(#(), #()), true)
+  assert_eq(@tuple_ext.eq_row(r1, r2), true)
+  assert_eq(@tuple_ext.eq_row(r1, r3), false)
+
+  assert_eq(@tuple_ext.compare_row(#(), #()), 0)
+  assert_eq(@tuple_ext.compare_row(r1, r2), 0)
+  assert_true(@tuple_ext.compare_row(r1, r3) < 0)
+  assert_true(@tuple_ext.compare_row(r3, r1) > 0)
+  assert_true(@tuple_ext.compare_row(r3, r4) < 0)
+
+  let h1 = Hasher()
+  let h2 = Hasher()
+  @tuple_ext.hash_row(r1, h1)
+  @tuple_ext.hash_row(r2, h2)
+  assert_eq(h1.finalize(), h2.finalize())
+
+  let def_row = @tuple_ext.default_row[#(sku : String, qty : Int, active : Bool)]()
+  assert_eq(def_row.sku, "")
+  assert_eq(def_row.qty, 0)
+  assert_eq(def_row.active, false)
+
+  assert_eq(@tuple_ext.format_row(#()), "#()")
+  assert_eq(
+    @tuple_ext.format_row(#(id = 1, name = "ada")),
+    "#(id = 1, name = ada)",
+  )
+  let buf = StringBuilder()
+  @tuple_ext.write_row(#(x = 7, ok = true), buf)
+  assert_eq(buf.to_string(), "#(x = 7, ok = true)")
+
+  // Structural Debug / Repr on NamedTuple rows
+  assert_eq(@tuple_ext.debug_row(#()), "{}")
+  assert_eq(@tuple_ext.to_repr_row(#()).to_string(), "{}")
+  assert_eq(
+    @tuple_ext.debug_row(#(id = 1, name = "ada")),
+    "{ id: 1, name: \"ada\" }",
+  )
+  assert_eq(
+    @tuple_ext.to_repr_row(#(id = 1, name = "ada", ok = true)).to_string(),
+    "{ id: 1, name: \"ada\", ok: true }",
+  )
+  let tag : DebugTag = { code: 200, label: "ok", }
+  assert_eq(
+    @tuple_ext.debug_row(#(tag = tag, items = [1, 2])),
+    "{ tag: { code: 200, label: \"ok\" }, items: [1, 2] }",
+  )
+}
+
+///|
+test "tuple_ext/protocols: positional tuple protocols including Debug / Repr" {
+  assert_eq(@tuple_ext.eq_tuple((), ()), true)
+  assert_eq(@tuple_ext.eq_tuple((1, "a"), (1, "a")), true)
+  assert_eq(@tuple_ext.eq_tuple((1, "a"), (1, "b")), false)
+
+  assert_eq(@tuple_ext.compare_tuple((), ()), 0)
+  assert_eq(@tuple_ext.compare_tuple((5,), (5,)), 0)
+  assert_true(@tuple_ext.compare_tuple((4,), (5,)) < 0)
+  assert_eq(@tuple_ext.compare_tuple((1, "a"), (1, "a")), 0)
+  assert_true(@tuple_ext.compare_tuple((1, "a"), (1, "b")) < 0)
+  assert_true(@tuple_ext.compare_tuple((2, "a"), (1, "z")) > 0)
+
+  let h1 = Hasher()
+  let h2 = Hasher()
+  @tuple_ext.hash_tuple((1, "a", true), h1)
+  @tuple_ext.hash_tuple((1, "a", true), h2)
+  assert_eq(h1.finalize(), h2.finalize())
+
+  assert_eq(@tuple_ext.default_tuple[()](), ())
+  assert_eq(@tuple_ext.default_tuple[(Int, String, Bool)](), (0, "", false))
+  assert_eq(@tuple_ext.format_tuple(()), "()")
+  assert_eq(@tuple_ext.format_tuple((42,)), "(42,)")
+  assert_eq(@tuple_ext.format_tuple((1, "ada", true)), "(1, ada, true)")
+
+  let buf = StringBuilder()
+  @tuple_ext.write_tuple((1, "ada"), buf)
+  assert_eq(buf.to_string(), "(1, ada)")
+
+  // Structural Debug / Repr on positional tuples
+  assert_eq(@tuple_ext.debug_tuple(()), "()")
+  assert_eq(@tuple_ext.to_repr_tuple(()).to_string(), "()")
+  assert_eq(@tuple_ext.debug_tuple((42,)), "(42)")
+  assert_eq(
+    @tuple_ext.debug_tuple((1, "ada", true)),
+    "(1, \"ada\", true)",
+  )
+  assert_eq(
+    @tuple_ext.to_repr_tuple((Some("hi"), [1, 2])).to_string(),
+    "(Some(\"hi\"), [1, 2])",
+  )
+}

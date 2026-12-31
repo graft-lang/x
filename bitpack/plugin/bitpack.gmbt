@@ -1,0 +1,767 @@
+///|
+priv enum BitpackTy {
+  BpBool
+  BpByte
+  BpInt16
+  BpUInt16
+  BpInt32
+  BpUInt32
+  BpInt64
+  BpUInt64
+}
+
+///|
+fn classify_bitpack_ty(ty : @elab.Ty) -> BitpackTy? {
+  match ty {
+    Prim(Bool) => Some(BpBool)
+    Prim(Byte) => Some(BpByte)
+    Prim(Int16) => Some(BpInt16)
+    Prim(UInt16) => Some(BpUInt16)
+    Prim(Int) => Some(BpInt32)
+    Prim(UInt) => Some(BpUInt32)
+    Prim(Int64) => Some(BpInt64)
+    Prim(UInt64) => Some(BpUInt64)
+    _ => None
+  }
+}
+
+///|
+fn bitpack_max_bits(ty : BitpackTy) -> Int {
+  match ty {
+    BpBool => 1
+    BpByte => 8
+    BpInt16 | BpUInt16 => 16
+    BpInt32 | BpUInt32 => 32
+    BpInt64 | BpUInt64 => 64
+  }
+}
+
+///|
+fn bitpack_emit_ty(ty : BitpackTy) -> @elab.Ty {
+  match ty {
+    BpBool => Prim(Bool)
+    BpByte => Prim(Byte)
+    BpInt16 => Prim(Int16)
+    BpUInt16 => Prim(UInt16)
+    BpInt32 => Prim(Int)
+    BpUInt32 => Prim(UInt)
+    BpInt64 => Prim(Int64)
+    BpUInt64 => Prim(UInt64)
+  }
+}
+
+///|
+fn mask_u64(width : Int) -> UInt64 {
+  if width >= 64 {
+    0xFFFF_FFFF_FFFF_FFFFUL
+  } else {
+    (1UL << width) - 1UL
+  }
+}
+
+///|
+fn mask_quote(width : Int) -> @elab.Quote {
+  let lit = @elab.Lit::u64_hex(mask_u64(width))
+  @graft.quote! { $lit }
+}
+
+///|
+fn clear_mask_quote(width : Int, off : Int) -> @elab.Quote {
+  let inv = (mask_u64(width) << off) ^ 0xFFFF_FFFF_FFFF_FFFFUL
+  let lit = @elab.Lit::u64_hex(inv)
+  @graft.quote! { $lit }
+}
+
+///|
+fn encode_needs_mask(ty : BitpackTy, width : Int) -> Bool {
+  match ty {
+    BpBool => false
+    BpByte => width < 8
+    BpUInt16 => width < 16
+    BpInt16 => true
+    BpInt32 | BpUInt32 => width < 32
+    BpInt64 | BpUInt64 => width < 64
+  }
+}
+
+///|
+fn encode_to_u64_quote(var_id : @elab.Ident, ty : BitpackTy) -> @elab.Quote {
+  match ty {
+    BpBool => @graft.quote! { (if $var_id { 1UL } else { 0UL }) }
+    BpByte => @graft.quote! { $var_id.to_uint64() }
+    BpInt16 =>
+      @graft.quote! { $var_id.to_int().reinterpret_as_uint().to_uint64() }
+    BpUInt16 => @graft.quote! { $var_id.to_uint().to_uint64() }
+    BpInt32 => @graft.quote! { $var_id.reinterpret_as_uint().to_uint64() }
+    BpUInt32 => @graft.quote! { $var_id.to_uint64() }
+    BpInt64 => @graft.quote! { $var_id.reinterpret_as_uint64() }
+    BpUInt64 => @graft.quote! { $var_id }
+  }
+}
+
+///|
+fn shifted_self_quote(off : Int, wrap_atom : Bool) -> @elab.Quote {
+  if off == 0 {
+    @graft.quote! { self.0 }
+  } else if wrap_atom {
+    @graft.quote! { (self.0 >> $off) }
+  } else {
+    @graft.quote! { self.0 >> $off }
+  }
+}
+
+///|
+fn extracted_bits_quote(
+  width : Int,
+  off : Int,
+  wrap_atom : Bool,
+) -> @elab.Quote {
+  if off + width == 64 {
+    return shifted_self_quote(off, wrap_atom)
+  }
+  let mask = mask_quote(width)
+  let raw = if off == 0 {
+    @graft.quote! { self.0 & $mask }
+  } else {
+    @graft.quote! { (self.0 >> $off) & $mask }
+  }
+  if wrap_atom {
+    @graft.quote! { ($raw) }
+  } else {
+    raw
+  }
+}
+
+///|
+fn decode_from_u64_quote(
+  ty : BitpackTy,
+  width : Int,
+  off : Int,
+) -> @elab.Quote {
+  match ty {
+    BpBool => {
+      let bit_mask = @elab.Lit::u64_hex(1UL << off)
+      @graft.quote! { (self.0 & $bit_mask) != 0UL }
+    }
+    BpByte => {
+      let bits = if width == 8 {
+        shifted_self_quote(off, true)
+      } else {
+        extracted_bits_quote(width, off, true)
+      }
+      @graft.quote! { $bits.to_byte() }
+    }
+    BpInt16 =>
+      if width < 16 {
+        let shift = 32 - width
+        let bits = shifted_self_quote(off, true)
+        @graft.quote! { Int16::from_int(($bits.to_uint() << $shift).reinterpret_as_int() >> $shift) }
+      } else {
+        let bits = shifted_self_quote(off, false)
+        @graft.quote! { Int16::from_int64(($bits).reinterpret_as_int64()) }
+      }
+    BpUInt16 => {
+      let bits = if width == 16 {
+        shifted_self_quote(off, true)
+      } else {
+        extracted_bits_quote(width, off, true)
+      }
+      @graft.quote! { $bits.to_uint().to_uint16() }
+    }
+    BpInt32 =>
+      if width < 32 {
+        let shift = 32 - width
+        let bits = shifted_self_quote(off, true)
+        @graft.quote! { ($bits.to_uint() << $shift).reinterpret_as_int() >> $shift }
+      } else {
+        let bits = shifted_self_quote(off, true)
+        @graft.quote! { $bits.to_uint().reinterpret_as_int() }
+      }
+    BpUInt32 => {
+      let bits = if width == 32 {
+        shifted_self_quote(off, true)
+      } else {
+        extracted_bits_quote(width, off, true)
+      }
+      @graft.quote! { $bits.to_uint() }
+    }
+    BpInt64 =>
+      if width < 64 {
+        let shift = 64 - width
+        let bits = shifted_self_quote(off, true)
+        @graft.quote! { ($bits << $shift).reinterpret_as_int64() >> $shift }
+      } else {
+        let bits = shifted_self_quote(off, true)
+        @graft.quote! { $bits.reinterpret_as_int64() }
+      }
+    BpUInt64 => extracted_bits_quote(width, off, false)
+  }
+}
+
+///|
+fn bp_fn_item(
+  is_pub : Bool,
+  packed_id : @elab.Ident,
+  method_name : String,
+  params : @elab.Quote,
+  ret : @elab.Quote,
+  body : @elab.Quote,
+  inline_hint~ : Bool = true,
+) -> @elab.Quote {
+  let m_id = @elab.Ident::raw(method_name)
+  match (is_pub, inline_hint) {
+    (true, true) =>
+      @graft.quote! {
+        #inline
+        pub fn $packed_id::$m_id($params) -> $ret {
+          $body
+        }
+      }
+    (true, false) =>
+      @graft.quote! {
+        pub fn $packed_id::$m_id($params) -> $ret {
+          $body
+        }
+      }
+    (false, true) =>
+      @graft.quote! {
+        #inline
+        #warnings("-unused_value")
+        fn $packed_id::$m_id($params) -> $ret {
+          $body
+        }
+      }
+    (false, false) =>
+      @graft.quote! {
+        #warnings("-unused_value")
+        fn $packed_id::$m_id($params) -> $ret {
+          $body
+        }
+      }
+  }
+}
+
+///|
+priv struct BitpackRawField {
+  name : String
+  param_name : String
+  tuple_index : Int?
+  ty : @elab.Ty
+  attrs : Array[@elab.AttrView]
+  span : @elab.Span
+}
+
+///|
+priv struct BitpackField {
+  name : String
+  param_name : String
+  tuple_index : Int?
+  span : @elab.Span
+  ty : BitpackTy
+  width : Int
+  offset : Int
+}
+
+///|
+priv enum BpArg {
+  Kv(
+    key~ : String,
+    key_span~ : @elab.Span,
+    val_stx~ : @elab.Syntax,
+    val_span~ : @elab.Span
+  )
+  Pos(stx~ : @elab.Syntax, span~ : @elab.Span)
+}
+
+///|
+fn parse_bp_args(stx : @elab.Syntax) -> Array[BpArg] {
+  let out : Array[BpArg] = []
+  let trimmed = stx.raw.trim().to_owned()
+  if trimmed.is_empty() {
+    return out
+  }
+  let parts = stx.split_top_level(",")
+  for part in parts {
+    let raw = part.raw.trim().to_owned()
+    if raw.is_empty() {
+      continue
+    }
+    let toks = part.tokens
+    if toks.length() >= 3 {
+      match (toks[0], toks[1]) {
+        (
+          Token(kind=Ident | UpperIdent | Keyword, text=key, span=key_span, ..),
+          Token(kind=Punct, text="=", ..),
+        ) => {
+          let rest : Array[@elab.TokenTree] = []
+          for i in 2..<toks.length() {
+            rest.push(toks[i])
+          }
+          let val_stx = @elab.Syntax::from_tokens(rest, scope=part.scope)
+          out.push(Kv(key~, key_span~, val_stx~, val_span=val_stx.span))
+          continue
+        }
+        _ => ()
+      }
+    }
+    out.push(Pos(stx=part, span=part.span))
+  }
+  out
+}
+
+///|
+fn parse_bit_width(
+  ctx : @elab.DeclCtx,
+  field_name : String,
+  stx : @elab.Syntax,
+  err_span : @elab.Span,
+) -> Int raise @elab.ElabFail {
+  match stx.as_int_lit() {
+    Some(w) if w > 0L && w <= 64L => w.to_int()
+    _ =>
+      ctx.fail(
+        "#@bitpack.bitpack field '\{field_name}' has invalid bit width '\{stx.raw.trim()}' (expected integer 1..=64)",
+        span=err_span,
+      )
+  }
+}
+
+///|
+fn find_unique_bits_attr(
+  ctx : @elab.DeclCtx,
+  field_name : String,
+  attrs : Array[@elab.AttrView],
+) -> @elab.AttrView? raise @elab.ElabFail {
+  let mut found : @elab.AttrView? = None
+  for a in attrs {
+    if a.name == "bits" {
+      if found is Some(_) {
+        ctx.fail(
+          "#@bitpack.bitpack field '\{field_name}' has duplicate #@bitpack.bits(...) attribute",
+          span=a.span,
+        )
+      }
+      found = Some(a)
+    }
+  }
+  found
+}
+
+///|
+/// Generates an unboxed `UInt64` bit-packed newtype (`<Name>Packed`) for record
+/// structs or tuple structs with:
+/// - `from_raw` masking high dirty bits above `total_bits`
+/// - `raw`, `bit_width`, `new`, `pack`, `unpack`, field getters (with sign
+///   extension for signed bitfields), and `with_<field>` updaters
+/// - collision-free handling of fields named `self`
+/// - MoonBit 1.0 `#derive(Eq, Hash, Debug)` + `pub extend` for public structs.
+#graft.decl_elab("bitpack", helpers=["bits"])
+pub fn elab_bitpack(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let span = site.span()
+  let (name, is_pub, type_params, decl_span, is_tuple, raw_fields, args_stx) : (
+    String,
+    Bool,
+    Array[String],
+    @elab.Span,
+    Bool,
+    Array[BitpackRawField],
+    @elab.Syntax,
+  ) = match site {
+    Attr(target=Struct(s), args~, ..) => {
+      let fs : Array[BitpackRawField] = []
+      for f in s.fields {
+        let pname = if f.name == "self" { "__bp_self_val" } else { f.name }
+        fs.push(
+          {
+            name: f.name,
+            param_name: pname,
+            tuple_index: None,
+            ty: f.ty,
+            attrs: f.attrs,
+            span: f.span,
+          },
+        )
+      }
+      (s.name, s.vis.is_pub(), s.type_params, s.span, false, fs, args)
+    }
+    Attr(target=TupleStruct(ts), args~, ..) => {
+      let fs : Array[BitpackRawField] = []
+      for i, fty in ts.fields {
+        let fname = "f\{i}"
+        fs.push(
+          {
+            name: fname,
+            param_name: fname,
+            tuple_index: Some(i),
+            ty: fty,
+            attrs: [],
+            span: ts.span,
+          },
+        )
+      }
+      (ts.name, ts.vis.is_pub(), ts.type_params, ts.span, true, fs, args)
+    }
+    Attr(..) => ctx.fail("#@bitpack.bitpack only applies to structs", span~)
+    _ =>
+      ctx.fail("#@bitpack.bitpack must be used as a struct attribute", span~)
+  }
+  if !type_params.is_empty() {
+    ctx.fail("#@bitpack.bitpack does not support generic structs", span~)
+  }
+  if raw_fields.is_empty() {
+    ctx.fail("#@bitpack.bitpack requires at least one field", span~)
+  }
+  let raw_args = parse_bp_args(args_stx)
+  let field_names : Map[String, Bool] = Map([])
+  for f in raw_fields {
+    field_names[f.name] = true
+  }
+  let overrides : Map[String, (@elab.Syntax, @elab.Span)] = Map([])
+  let mut pos_idx = 0
+  for arg in raw_args {
+    match arg {
+      Kv(key~, key_span~, val_stx~, val_span~) => {
+        if !field_names.contains(key) {
+          ctx.fail(
+            "#@bitpack.bitpack unknown field '\{key}' in width overrides for struct '\{name}'",
+            span=key_span,
+          )
+        }
+        if overrides.contains(key) {
+          ctx.fail(
+            "#@bitpack.bitpack duplicate width override for field '\{key}'",
+            span=key_span,
+          )
+        }
+        overrides[key] = (val_stx, val_span)
+      }
+      Pos(stx=p_stx, span=arg_span) =>
+        if is_tuple {
+          if pos_idx >= raw_fields.length() {
+            ctx.fail(
+              "#@bitpack.bitpack too many positional width arguments for tuple struct '\{name}' (has \{raw_fields.length()} field(s))",
+              span=arg_span,
+            )
+          }
+          let fname = raw_fields[pos_idx].name
+          if overrides.contains(fname) {
+            ctx.fail(
+              "#@bitpack.bitpack duplicate width override for tuple field '\{fname}'",
+              span=arg_span,
+            )
+          }
+          overrides[fname] = (p_stx, arg_span)
+          pos_idx += 1
+        } else {
+          ctx.fail(
+            "#@bitpack.bitpack unexpected positional argument '\{p_stx.raw.trim()}' (expected field=width)",
+            span=arg_span,
+          )
+        }
+    }
+  }
+  let field_name_set : Map[String, Bool] = Map([])
+  for f in raw_fields {
+    if f.name == "raw" ||
+      f.name == "from_raw" ||
+      f.name == "bit_width" ||
+      f.name == "new" ||
+      f.name == "pack" ||
+      f.name == "unpack" ||
+      f.name == "equal" ||
+      f.name == "not_equal" ||
+      f.name == "hash" ||
+      f.name == "hash_combine" ||
+      f.name == "to_repr" ||
+      f.name == "__bp_self_val" {
+      ctx.fail(
+        "#@bitpack.bitpack field '\{f.name}' collides with generated method '\{name}Packed::\{f.name}'",
+        span=f.span,
+      )
+    }
+    field_name_set[f.name] = true
+  }
+  for f in raw_fields {
+    if field_name_set.contains("with_\{f.name}") {
+      ctx.fail(
+        "#@bitpack.bitpack field 'with_\{f.name}' collides with generated updater '\{name}Packed::with_\{f.name}'",
+        span=f.span,
+      )
+    }
+  }
+  let layout : Array[BitpackField] = []
+  let mut offset : Int = 0
+  for f in raw_fields {
+    guard classify_bitpack_ty(f.ty) is Some(bp_ty) else {
+      ctx.fail(
+        "#@bitpack.bitpack field '\{f.name}' has unsupported type '\{f.ty.to_source()}' (expected Bool, Byte, Int16/UInt16, Int/UInt, or Int64/UInt64)",
+        span=f.span,
+      )
+    }
+    let max_bits = bitpack_max_bits(bp_ty)
+    let (width, width_span) : (Int, @elab.Span) = match find_unique_bits_attr(
+      ctx,
+      f.name,
+      f.attrs,
+    ) {
+      Some(attr) => {
+        if overrides.get(f.name) is Some((_, ov_span)) {
+          ctx.fail(
+            "#@bitpack.bitpack field '\{f.name}' specifies bit width in both #@bitpack.bits(...) and #@bitpack.bitpack(...)",
+            span=ov_span,
+          )
+        }
+        (parse_bit_width(ctx, f.name, attr.args, attr.span), attr.span)
+      }
+      None =>
+        match overrides.get(f.name) {
+          Some((w_stx, w_span)) =>
+            (parse_bit_width(ctx, f.name, w_stx, w_span), w_span)
+          None => (max_bits, f.span)
+        }
+    }
+    if width > max_bits {
+      ctx.fail(
+        "#@bitpack.bitpack field '\{f.name}' width \{width} exceeds \{f.ty.to_source()} capacity (\{max_bits} bits)",
+        span=width_span,
+      )
+    }
+    if offset + width > 64 {
+      ctx.fail(
+        "#@bitpack.bitpack struct '\{name}' exceeds 64 bits (total \{offset + width} bits at field '\{f.name}')",
+        span=f.span,
+      )
+    }
+    layout.push(
+      {
+        name: f.name,
+        param_name: f.param_name,
+        tuple_index: f.tuple_index,
+        span: f.span,
+        ty: bp_ty,
+        width,
+        offset,
+      },
+    )
+    offset = offset + width
+  }
+  let total_bits = offset
+  let name_id = @elab.Ident::raw(name, span=decl_span)
+  let packed = "\{name}Packed"
+  let packed_id = @elab.Ident::raw(packed, span=decl_span)
+
+  let items : Array[@elab.Quote] = []
+  items.push(
+    if is_pub {
+      @graft.quote! {
+        #derive(Eq, Hash, Debug)
+        pub struct $packed_id(UInt64)
+      }
+    } else {
+      @graft.quote! {
+        #derive(Eq, Hash, Debug)
+        struct $packed_id(UInt64)
+      }
+    },
+  )
+  if is_pub {
+    items.push(
+      @graft.quote! { pub extend $packed_id with Eq::{equal, not_equal} },
+    )
+    items.push(
+      @graft.quote! { pub extend $packed_id with Hash::{hash, hash_combine} },
+    )
+    items.push(@graft.quote! { pub extend $packed_id with Debug::{to_repr} })
+  }
+
+  // Mask high dirty bits in `from_raw` whenever total_bits < 64.
+  let from_raw_body = if total_bits < 64 {
+    let full_mask = mask_quote(total_bits)
+    @graft.quote! { $packed_id(raw & $full_mask) }
+  } else {
+    @graft.quote! { $packed_id(raw) }
+  }
+  items.push(
+    bp_fn_item(
+      is_pub,
+      packed_id,
+      "from_raw",
+      @graft.quote! { raw : UInt64 },
+      @graft.quote! { $packed_id },
+      from_raw_body,
+    ),
+  )
+
+  items.push(
+    bp_fn_item(
+      is_pub,
+      packed_id,
+      "raw",
+      @graft.quote! { self : $packed_id },
+      @graft.quote! { UInt64 },
+      @graft.quote! { self.0 },
+    ),
+  )
+
+  items.push(
+    bp_fn_item(
+      is_pub,
+      packed_id,
+      "bit_width",
+      @elab.Quote::empty(),
+      @graft.quote! { Int },
+      @graft.quote! { $total_bits },
+    ),
+  )
+
+  let single_field = layout.length() == 1
+  let encode_shifted = fn(
+    var_id : @elab.Ident,
+    ty : BitpackTy,
+    width : Int,
+    off : Int,
+    is_single : Bool,
+  ) -> @elab.Quote {
+    if ty is BpBool {
+      let bit_mask = @elab.Lit::u64_hex(1UL << off)
+      return @graft.quote! { (if $var_id { $bit_mask } else { 0UL }) }
+    }
+    let enc = encode_to_u64_quote(var_id, ty)
+    let masked = if encode_needs_mask(ty, width) {
+      let mask = mask_quote(width)
+      if is_single && off == 0 {
+        @graft.quote! { $enc & $mask }
+      } else {
+        @graft.quote! { ($enc & $mask) }
+      }
+    } else {
+      enc
+    }
+    if off == 0 {
+      masked
+    } else {
+      @graft.quote! { ($masked << $off) }
+    }
+  }
+  let new_params : Array[@elab.Quote] = []
+  let new_terms : Array[@elab.Quote] = []
+  let pack_args : Array[@elab.Quote] = []
+  let unpack_fields : Array[@elab.Quote] = []
+  let unpack_tuple_args : Array[@elab.Quote] = []
+  for entry in layout {
+    let fid = @elab.Ident::raw(entry.name, span=entry.span)
+    let pid = @elab.Ident::raw(entry.param_name, span=entry.span)
+    let emit_ty = bitpack_emit_ty(entry.ty)
+    new_params.push(@graft.quote! { $pid : $emit_ty })
+    new_terms.push(
+      encode_shifted(pid, entry.ty, entry.width, entry.offset, single_field),
+    )
+    match entry.tuple_index {
+      Some(idx) => {
+        pack_args.push(@graft.quote! { v.$idx })
+        unpack_tuple_args.push(@graft.quote! { $packed_id::$fid(self) })
+      }
+      None => {
+        pack_args.push(@graft.quote! { v.$fid })
+        unpack_fields.push(@graft.quote! { $fid: $packed_id::$fid(self), })
+      }
+    }
+  }
+
+  items.push(
+    bp_fn_item(
+      is_pub,
+      packed_id,
+      "new",
+      @graft.quote! { $*(new_params, ", ") },
+      @graft.quote! { $packed_id },
+      @graft.quote! { $packed_id($*(new_terms, " | ")) },
+    ),
+  )
+
+  items.push(
+    bp_fn_item(
+      is_pub,
+      packed_id,
+      "pack",
+      @graft.quote! { v : $name_id },
+      @graft.quote! { $packed_id },
+      @graft.quote! { $packed_id::new($*(pack_args, ", ")) },
+    ),
+  )
+
+  let unpack_body = if is_tuple {
+    @graft.quote! { $name_id($*(unpack_tuple_args, ", ")) }
+  } else {
+    @graft.quote! {
+      $name_id::{
+        $*(unpack_fields, "\n")
+      }
+    }
+  }
+  items.push(
+    bp_fn_item(
+      is_pub,
+      packed_id,
+      "unpack",
+      @graft.quote! { self : $packed_id },
+      @graft.quote! { $name_id },
+      unpack_body,
+      inline_hint=false,
+    ),
+  )
+
+  let val_id = @elab.Ident::raw("val")
+  for entry in layout {
+    let emit_ty = bitpack_emit_ty(entry.ty)
+    let decode_body = decode_from_u64_quote(entry.ty, entry.width, entry.offset)
+    items.push(
+      bp_fn_item(
+        is_pub,
+        packed_id,
+        entry.name,
+        @graft.quote! { self : $packed_id },
+        @graft.quote! { $emit_ty },
+        decode_body,
+      ),
+    )
+
+    let update_expr = if entry.offset == 0 && entry.width == 64 {
+      encode_to_u64_quote(val_id, entry.ty)
+    } else {
+      let clear_mask = clear_mask_quote(entry.width, entry.offset)
+      let shifted_val = encode_shifted(
+        val_id,
+        entry.ty,
+        entry.width,
+        entry.offset,
+        false,
+      )
+      @graft.quote! { (self.0 & $clear_mask) | $shifted_val }
+    }
+    items.push(
+      bp_fn_item(
+        is_pub,
+        packed_id,
+        "with_\{entry.name}",
+        @graft.quote! { self : $packed_id, val : $emit_ty },
+        @graft.quote! { $packed_id },
+        @graft.quote! { $packed_id($update_expr) },
+      ),
+    )
+  }
+
+  ctx.record_hover(
+    @elab.HoverTip::new(
+      span,
+      "**`\{packed}`** — \{total_bits}-bit packed UInt64 layout",
+    ),
+  )
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="bitpack(\{total_bits} bits)",
+  )
+}

@@ -1,0 +1,62 @@
+///|
+/// Monadic unary type constructor (`Self[_]`) extending `Applicative`,
+/// supporting sequential dependent composition via `flat_map`.
+///
+/// Implemented for `Option[_]` and `Result[_, E]`. Sequence containers
+/// (`Array`, `FixedArray`, `ReadOnlyArray`) intentionally omit `Monad`
+/// alongside `Applicative` because every lawful `Monad` induces a unique
+/// `Applicative` (`ap(ff, fa) == flat_map(ff, fn(f) { fmap(fa, f) })`),
+/// which would force Cartesian-product `ap` over element-wise zip under
+/// coherent trait resolution.
+pub(open) trait Monad: Applicative where Self[_] {
+  fn[A, B] flat_map(fa : Self[A], f : (A) -> Self[B]) -> Self[B]
+}
+
+///|
+pub impl Monad for Option[_] {
+  fn flat_map(fa, f) {
+    match fa {
+      Some(x) => f(x)
+      None => None
+    }
+  }
+}
+
+///|
+pub impl[E] Monad for Result[_, E] {
+  fn flat_map(fa, f) {
+    match fa {
+      Ok(x) => f(x)
+      Err(e) => Err(e)
+    }
+  }
+}
+
+///|
+/// Sequentially chains `fa : F[A]` into `f : (A) -> F[B]` for any `Monad`
+/// (monomorphized per call-site constructor, with pre-specialized exports for
+/// `Option` and `Result`).
+#graft.monomorph
+#graft.specialize(Option[_], Result[_, E])
+pub fn[F[_] : Monad, A, B] flat_map(fa : F[A], f : (A) -> F[B]) -> F[B] {
+  F::flat_map(fa, f)
+}
+
+///|
+/// Pipeline-friendly alias for `flat_map`, chaining `fa : F[A]` into
+/// `f : (A) -> F[B]` for any `Monad`.
+#graft.monomorph
+#graft.specialize(Option[_], Result[_, E])
+pub fn[F[_] : Monad, A, B] and_then(fa : F[A], f : (A) -> F[B]) -> F[B] {
+  F::flat_map(fa, f)
+}
+
+///|
+/// Flattens one layer of a nested `Monad` value (`F[F[A]] -> F[A]`)
+/// (monomorphized per call-site constructor, with pre-specialized exports for
+/// `Option` and `Result`).
+#graft.monomorph
+#graft.specialize(Option[_], Result[_, E])
+pub fn[F[_] : Monad, A] join(ffa : F[F[A]]) -> F[A] {
+  F::flat_map(ffa, fn(fa : F[A]) -> F[A] { fa })
+}

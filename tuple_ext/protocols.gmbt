@@ -1,0 +1,348 @@
+///|
+/// `All`-discharged structural protocol helpers (`Eq`, `Compare`, `Hash`,
+/// `Show`, `Debug`, `Default`) for anonymous `NamedTuple` rows and positional
+/// `Tuple`s.
+///
+/// Nominal `struct` types should use MoonBit 1.0's native
+/// `#derive(Eq, Compare, Hash, Debug, Default)` instead.
+
+///|
+/// Structural element-by-element equality over any positional `Tuple` whose
+/// elements all satisfy `Eq` (discharged via `All[T, Eq]`).
+#graft.monomorph
+pub fn[T : Tuple] eq_tuple(a : T, b : T) -> Bool where All[T, Eq] {
+  #inline match T {
+    () => true
+    (H, ..Tail) => {
+      let (ha, ta) = @tuple.split_head(a)
+      let (hb, tb) = @tuple.split_head(b)
+      ha == hb && eq_tuple(ta, tb)
+    }
+  }
+}
+
+///|
+/// Structural field-by-field equality over any `NamedTuple` whose fields all
+/// satisfy `Eq` (discharged via `All[R, Eq]`).
+#graft.monomorph
+pub fn[R : NamedTuple] eq_row(a : R, b : R) -> Bool where All[R, Eq] {
+  #inline match R {
+    #() => true
+    #(K : V, ..Rest) => {
+      let (va, ra) = @tuple.split_head(a)
+      let (vb, rb) = @tuple.split_head(b)
+      va == vb && eq_row(ra, rb)
+    }
+  }
+}
+
+///|
+/// Structural lexicographic comparison over any positional `Tuple` whose
+/// elements all satisfy `Compare` (discharged via `All[T, Compare]`).
+#graft.monomorph
+pub fn[T : Tuple] compare_tuple(a : T, b : T) -> Int where All[T, Compare] {
+  #inline match T {
+    () => 0
+    (H,) => Compare::compare(@tuple.split_head(a).0, @tuple.split_head(b).0)
+    (H, ..Tail) => {
+      let (ha, ta) = @tuple.split_head(a)
+      let (hb, tb) = @tuple.split_head(b)
+      let c = Compare::compare(ha, hb)
+      if c != 0 {
+        c
+      } else {
+        compare_tuple(ta, tb)
+      }
+    }
+  }
+}
+
+///|
+/// Structural lexicographic field-order comparison over any `NamedTuple` whose
+/// fields all satisfy `Compare` (discharged via `All[R, Compare]`).
+#graft.monomorph
+pub fn[R : NamedTuple] compare_row(a : R, b : R) -> Int where All[R, Compare] {
+  #inline match R {
+    #() => 0
+    #(K : V, ..Rest) => {
+      let (va, ra) = @tuple.split_head(a)
+      let (vb, rb) = @tuple.split_head(b)
+      let c = Compare::compare(va, vb)
+      #inline match Rest {
+        #() => c
+        _ => if c != 0 { c } else { compare_row(ra, rb) }
+      }
+    }
+  }
+}
+
+///|
+/// Structural element-by-element hashing over any positional `Tuple` whose
+/// elements all satisfy `Hash` (discharged via `All[T, Hash]`).
+#graft.monomorph
+pub fn[T : Tuple] hash_tuple(
+  t : T,
+  hasher : Hasher,
+) -> Unit where All[T, Hash] {
+  #inline match T {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(t)
+      Hash::hash_combine(h, hasher)
+      hash_tuple(tail, hasher)
+    }
+  }
+}
+
+///|
+/// Structural field-by-field hashing over any `NamedTuple` whose fields all
+/// satisfy `Hash` (discharged via `All[R, Hash]`).
+#graft.monomorph
+pub fn[R : NamedTuple] hash_row(
+  r : R,
+  hasher : Hasher,
+) -> Unit where All[R, Hash] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r)
+      Hash::hash_combine(v, hasher)
+      hash_row(rest, hasher)
+    }
+  }
+}
+
+///|
+fn[R : NamedTuple] write_format_fields_rest(
+  r : R,
+  buf : &Logger,
+) -> Unit where All[R, Show] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r)
+      buf.write_string(
+        @tuple.label_name[LabelConcat[", ", LabelConcat[K, " = "]]](),
+      )
+      Show::output(v, buf)
+      write_format_fields_rest(rest, buf)
+    }
+  }
+}
+
+///|
+fn[T : Tuple] write_format_elems_rest(
+  t : T,
+  buf : &Logger,
+) -> Unit where All[T, Show] {
+  #inline match T {
+    () => ()
+    (H, ..Tail) => {
+      buf.write_string(", ")
+      let (h, tail) = @tuple.split_head(t)
+      Show::output(h, buf)
+      write_format_elems_rest(tail, buf)
+    }
+  }
+}
+
+///|
+/// Appends a human-readable `Show`-based representation `(v0, v1)` (or `(v0,)`
+/// for 1-tuples) of positional `Tuple` `t` directly to `buf` (`&Logger`).
+#graft.monomorph
+pub fn[T : Tuple] write_tuple(
+  t : T,
+  buf : &Logger,
+) -> Unit where All[T, Show] {
+  #inline match T {
+    () => buf.write_string("()")
+    (H, ..Tail) => {
+      buf.write_char('(')
+      let (h, tail) = @tuple.split_head(t)
+      Show::output(h, buf)
+      #inline match Tail {
+        () => buf.write_string(",)")
+        _ => {
+          write_format_elems_rest(tail, buf)
+          buf.write_char(')')
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Formats a positional `Tuple` as a `String` using `Show` (`All[T, Show]`).
+/// See `to_repr_tuple` and `debug_tuple` for structural `Debug` / `Repr` output.
+#graft.monomorph
+pub fn[T : Tuple] format_tuple(t : T) -> String where All[T, Show] {
+  #inline match T {
+    () => "()"
+    _ => {
+      let buf = StringBuilder()
+      write_tuple(t, buf)
+      buf.to_string()
+    }
+  }
+}
+
+///|
+/// Appends a human-readable `Show`-based representation `#(k0 = v0, k1 = v1)`
+/// of `NamedTuple` `r` directly to `buf` (`&Logger`).
+#graft.monomorph
+pub fn[R : NamedTuple] write_row(
+  r : R,
+  buf : &Logger,
+) -> Unit where All[R, Show] {
+  #inline match R {
+    #() => buf.write_string("#()")
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r)
+      buf.write_string(
+        @tuple.label_name[LabelConcat["#(", LabelConcat[K, " = "]]](),
+      )
+      Show::output(v, buf)
+      write_format_fields_rest(rest, buf)
+      buf.write_char(')')
+    }
+  }
+}
+
+///|
+/// Formats a `NamedTuple` as `#(k0 = v0, k1 = v1)` using `Show` (`All[R, Show]`).
+/// See `to_repr_row` and `debug_row` for structural `Debug` / `Repr` output.
+#graft.monomorph
+pub fn[R : NamedTuple] format_row(r : R) -> String where All[R, Show] {
+  #inline match R {
+    #() => "#()"
+    _ => {
+      let buf = StringBuilder()
+      write_row(r, buf)
+      buf.to_string()
+    }
+  }
+}
+
+///|
+fn[T : Tuple] push_repr_elems(
+  t : T,
+  out : Array[Repr],
+) -> Unit where All[T, Debug] {
+  #inline match T {
+    () => {
+      let _ = t
+      let _ = out
+    }
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(t)
+      let rh : Repr = Debug::to_repr(h)
+      out.push(rh)
+      push_repr_elems(tail, out)
+    }
+  }
+}
+
+///|
+fn[R : NamedTuple] push_repr_fields(
+  r : R,
+  out : Map[String, Repr],
+) -> Unit where All[R, Debug] {
+  #inline match R {
+    #() => {
+      let _ = r
+      let _ = out
+    }
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r)
+      let k : String = @tuple.label_name[K]()
+      let rv : Repr = Debug::to_repr(v)
+      out[k] = rv
+      push_repr_fields(rest, out)
+    }
+  }
+}
+
+///|
+/// Builds a structural MoonBit `Repr` for any positional `Tuple` whose elements
+/// all satisfy `Debug` (discharged via `All[T, Debug]`).
+#graft.monomorph
+pub fn[T : Tuple] to_repr_tuple(t : T) -> Repr where All[T, Debug] {
+  #inline match T {
+    () => {
+      let _ = t
+      Repr::unit()
+    }
+    _ => {
+      let elems : Array[Repr] = Array(
+        capacity=@tuple.const_int[@tuple.Size[T]](),
+      )
+      push_repr_elems(t, elems)
+      Repr::tuple(elems)
+    }
+  }
+}
+
+///|
+/// Formats a positional `Tuple` into its `Debug` string representation
+/// (discharged via `All[T, Debug]`).
+#graft.monomorph
+pub fn[T : Tuple] debug_tuple(t : T) -> String where All[T, Debug] {
+  to_repr_tuple(t).to_string()
+}
+
+///|
+/// Builds a structural MoonBit record `Repr` for any `NamedTuple` whose fields
+/// all satisfy `Debug` (discharged via `All[R, Debug]`).
+#graft.monomorph
+pub fn[R : NamedTuple] to_repr_row(r : R) -> Repr where All[R, Debug] {
+  #inline match R {
+    #() => {
+      let _ = r
+      Repr::record(Map([]))
+    }
+    _ => {
+      let fields : Map[String, Repr] = Map(
+        [],
+        capacity=@tuple.const_int[@tuple.Size[R]](),
+      )
+      push_repr_fields(r, fields)
+      Repr::record(fields)
+    }
+  }
+}
+
+///|
+/// Formats a `NamedTuple` into its `Debug` string representation
+/// (discharged via `All[R, Debug]`).
+#graft.monomorph
+pub fn[R : NamedTuple] debug_row(r : R) -> String where All[R, Debug] {
+  to_repr_row(r).to_string()
+}
+
+///|
+/// Constructs a positional `Tuple` whose elements are each initialized via
+/// `Default::default()` (discharged via `All[T, Default]`).
+#graft.monomorph
+pub fn[T : Tuple] default_tuple() -> T where All[T, Default] {
+  #inline match T {
+    () => ()
+    (H, ..Tail) => {
+      let h : H = Default::default()
+      @tuple.cons_head(h, default_tuple[Tail]())
+    }
+  }
+}
+
+///|
+/// Constructs a `NamedTuple` whose fields are each initialized via
+/// `Default::default()` (discharged via `All[R, Default]`).
+#graft.monomorph
+pub fn[R : NamedTuple] default_row() -> R where All[R, Default] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let v : V = Default::default()
+      @tuple.cons_named[K](v, default_row[Rest]())
+    }
+  }
+}

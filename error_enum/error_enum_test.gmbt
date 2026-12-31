@@ -1,0 +1,46 @@
+///|
+#@error_enum.error_enum
+pub suberror LoadError {
+  #@error_enum.msg("request timed out {{ok}}")
+  Timeout
+  #@error_enum.msg("")
+  Silent
+  MissingKey(String)
+  #@error_enum.msg("HTTP {0} on {url} (retries={retries})")
+  HTTPStatus(Int, url~ : String, retries~ : Int)
+  #@error_enum.msg("code={0}")
+  CodeOnly(Int, detail~ : String)
+  #@error_enum.msg("boom 🚀 {0}")
+  RocketFail(Int)
+}
+
+///|
+fn fail_with_status() -> Int raise LoadError {
+  raise LoadError::from_http_status(503, url="/api", retries=3)
+}
+
+///|
+test "x/error_enum: E2E Show::to_string, #@error_enum.msg templates, unused fields, and from_* helpers" {
+  let e1 = LoadError::from_timeout()
+  assert_eq(e1.to_string(), "request timed out {ok}")
+
+  let e2 = LoadError::from_silent()
+  assert_eq(e2.to_string(), "")
+
+  let e3 = LoadError::from_missing_key("API_KEY")
+  assert_eq(e3.to_string(), "MissingKey: API_KEY")
+
+  let e4 = LoadError::from_code_only(42, detail="ignored")
+  assert_eq(e4.to_string(), "code=42")
+
+  let e5 = LoadError::from_rocket_fail(99)
+  assert_eq(e5.to_string(), "boom 🚀 99")
+
+  let msg = try {
+    let _ = fail_with_status()
+    "ok"
+  } catch {
+    err => Show::to_string(err)
+  }
+  assert_eq(msg, "HTTP 503 on /api (retries=3)")
+}

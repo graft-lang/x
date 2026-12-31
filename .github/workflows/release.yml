@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run publish preflight without uploading to mooncakes"
+        type: boolean
+        required: true
+        default: true
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install graft_cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          moon install graft-lang/graft_cli@0.2.1 --bin "$HOME/.local/bin"
+          "$HOME/.local/bin/graft_cli" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Configure Mooncakes credentials
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          MOONCAKES_TOKEN: ${{ secrets.MOONCAKES_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$MOONCAKES_TOKEN"
+          mkdir -p "$HOME/.moon"
+          printf '{"token":"%s"}\n' "$MOONCAKES_TOKEN" > "$HOME/.moon/credentials.json"
+          chmod 600 "$HOME/.moon/credentials.json"
+
+      - name: Publish graft-lang/x to Mooncakes
+        shell: bash
+        run: |
+          set -euo pipefail
+          graft_cli gen --include-tests .
+          moon check --deny-warn --target wasm-gc
+          moon check --deny-warn --target js
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            graft_cli publish --dry-run --target native
+          else
+            graft_cli publish --target native
+          fi

@@ -1,0 +1,247 @@
+///|
+#derive(Eq, Debug)
+priv struct SrcSpan {
+  start : Int
+  end : Int
+}
+
+///|
+#derive(Eq, Debug)
+priv struct Arm {
+  pat : String
+  guard_ : Expr?
+  body : Expr
+}
+
+///|
+#derive(Eq, Debug)
+priv enum Stmt {
+  LetStmt(String, Expr)
+  ExprStmt(Expr)
+}
+
+///|
+#derive(Eq, Debug)
+#@traverse.traverse
+priv enum Expr {
+  IntLit(Int, SrcSpan)
+  Var(String, SrcSpan)
+  Add(Expr, Expr)
+  Block(Array[Stmt], Expr)
+  Match(Expr, Array[Arm])
+  #@traverse.skip
+  Frozen(Expr)
+  #@traverse.bind(0)
+  BindNode(Expr, Expr)
+  Dict(Map[String, Expr])
+  Slice(ArrayView[Expr])
+  Meta(#(tag : String, body : Expr))
+  Boxed((Expr,))
+  Fallible(Result[Expr, String])
+}
+
+///|
+test "x/traverse: E2E mutually recursive Expr/Arm/Stmt visit, any, and map with skip/bind & pruning" {
+  let sp : SrcSpan = { start: 0, end: 1 }
+  let ast : Expr = Block(
+    [
+      LetStmt("x", Add(IntLit(1, sp), Var("a", sp))),
+      ExprStmt(Frozen(Var("hidden_in_skip", sp))),
+    ],
+    Match(
+      Var("x", sp),
+      [
+        {
+          pat: "0",
+          guard_: Some(Var("g", sp)),
+          body: BindNode(Var("bound_not_visited", sp), IntLit(10, sp)),
+        },
+      ],
+    ),
+  )
+
+  // 1. visit_expr penetrates Stmt -> Array[Stmt] and Arm -> Option[Expr] + Expr,
+  //    skips Frozen (#@traverse.skip) and slot 0 of BindNode (#@traverse.bind(0)).
+  let vars : Array[String] = []
+  visit_expr(ast, fn(e) {
+    match e {
+      Var(name, _) => vars.push(name)
+      _ => ()
+    }
+  })
+  assert_eq(vars, ["a", "x", "g"])
+
+  // 2. any_expr short-circuits and respects skip/bind boundaries.
+  assert_eq(
+    any_expr(ast, fn(e) { e is Var("g", _) }),
+    true,
+  )
+  assert_eq(
+    any_expr(ast, fn(e) { e is Var("hidden_in_skip", _) }),
+    false,
+  )
+  assert_eq(
+    any_expr(ast, fn(e) { e is Var("bound_not_visited", _) }),
+    false,
+  )
+
+  // 3. map_expr rewrites bottom-up across Expr, Stmt, and Arm while preserving
+  //    skipped/bound subtrees and SrcSpan leaves untouched.
+  let doubled = map_expr(ast, fn(e) {
+    match e {
+      IntLit(n, s) => IntLit(n * 2, s)
+      other => other
+    }
+  })
+  let nums : Array[Int] = []
+  visit_expr(doubled, fn(e) {
+    match e {
+      IntLit(n, _) => nums.push(n)
+      _ => ()
+    }
+  })
+  assert_eq(nums, [2, 20])
+
+  // Verify Frozen and BindNode(0) were preserved verbatim.
+  match doubled {
+    Block(stmts, Match(_, arms)) => {
+      assert_eq(stmts[1], ExprStmt(Frozen(Var("hidden_in_skip", sp))))
+      assert_eq(
+        arms[0].body,
+        BindNode(Var("bound_not_visited", sp), IntLit(20, sp)),
+      )
+    }
+    _ => panic()
+  }
+}
+
+///|
+test "x/traverse: Map, ArrayView, NamedTuple, and 1-tuple visit/any/map E2E" {
+  let sp : SrcSpan = { start: 0, end: 1 }
+  let slice_backing : Array[Expr] = [IntLit(3, sp), Var("in_view", sp)]
+  let rich : Expr = Dict(
+    Map([
+      ("k1", Slice(slice_backing[:])),
+      ("k2", Meta(#(tag = "m", body = Boxed((Add(IntLit(4, sp), Var("in_nt", sp)),))))),
+    ]),
+  )
+
+  let found_vars : Array[String] = []
+  visit_expr(rich, fn(e) {
+    match e {
+      Var(name, _) => found_vars.push(name)
+      _ => ()
+    }
+  })
+  assert_eq(found_vars, ["in_view", "in_nt"])
+  assert_eq(any_expr(rich, fn(e) { e is Var("in_view", _) }), true)
+  assert_eq(any_expr(rich, fn(e) { e is Var("in_nt", _) }), true)
+  assert_eq(any_expr(rich, fn(e) { e is Var("missing", _) }), false)
+
+  let bumped = map_expr(rich, fn(e) {
+    match e {
+      IntLit(n, s) => IntLit(n + 10, s)
+      other => other
+    }
+  })
+  let nums : Array[Int] = []
+  visit_expr(bumped, fn(e) {
+    match e {
+      IntLit(n, _) => nums.push(n)
+      _ => ()
+    }
+  })
+  assert_eq(nums, [13, 14])
+
+  // Core Result[Expr, String] traversal and rewrite
+  let ok_res : Expr = Fallible(Ok(IntLit(5, sp)))
+  let err_res : Expr = Fallible(Err("oops"))
+  assert_eq(any_expr(ok_res, fn(e) { e is IntLit(5, _) }), true)
+  assert_eq(any_expr(err_res, fn(e) { e is IntLit(_, _) }), false)
+  let mapped_res = map_expr(ok_res, fn(e) {
+    match e {
+      IntLit(n, s) => IntLit(n + 1, s)
+      other => other
+    }
+  })
+  assert_eq(mapped_res, Fallible(Ok(IntLit(6, sp))))
+  assert_eq(map_expr(err_res, fn(e) { e }), err_res)
+}
+
+///|
+priv suberror TraverseBoom {
+  BadVar(String)
+}
+
+///|
+#derive(Eq, Debug)
+#@traverse.traverse
+priv enum SetNode {
+  Atom(Int)
+  Group(Set[SetNode])
+}
+
+///|
+impl Hash for SetNode with hash_combine(self, hasher) {
+  match self {
+    Atom(x) => {
+      hasher.combine_int(0)
+      hasher.combine_int(x)
+    }
+    Group(xs) => {
+      let mut acc = 0
+      for item in xs {
+        acc = acc ^ Hash::hash(item)
+      }
+      hasher.combine_int(1)
+      hasher.combine_int(acc)
+    }
+  }
+}
+
+///|
+test "x/traverse: raise?-safe Map rewrite and Set[T] visit/any/map E2E" {
+  let sp : SrcSpan = { start: 0, end: 1 }
+  let m : Expr = Dict(Map([("a", Var("bad", sp))]))
+  let mut caught = false
+  try {
+    let _ = map_expr(m, fn(e) raise TraverseBoom {
+      match e {
+        Var(name, _) if name == "bad" => raise BadVar(name)
+        other => other
+      }
+    })
+  } catch {
+    BadVar(name) => caught = name == "bad"
+  }
+  assert_true(caught)
+
+  let g : SetNode = Group(Set([Atom(1), Atom(2), Group(Set([Atom(3)]))]))
+  let mut sum = 0
+  visit_set_node(g, fn(n) {
+    match n {
+      Atom(x) => sum += x
+      _ => ()
+    }
+  })
+  assert_eq(sum, 6)
+  assert_eq(any_set_node(g, fn(n) { n is Atom(3) }), true)
+  assert_eq(any_set_node(g, fn(n) { n is Atom(9) }), false)
+
+  let doubled = map_set_node(g, fn(n) {
+    match n {
+      Atom(x) => Atom(x * 10)
+      other => other
+    }
+  })
+  let mut sum2 = 0
+  visit_set_node(doubled, fn(n) {
+    match n {
+      Atom(x) => sum2 += x
+      _ => ()
+    }
+  })
+  assert_eq(sum2, 60)
+}
+
+

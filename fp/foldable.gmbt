@@ -1,0 +1,217 @@
+///|
+/// Foldable unary type constructor (`Self[_]`) supporting left-to-right and
+/// right-to-left reduction over contained elements.
+pub(open) trait Foldable where Self[_] {
+  fn[A, B] fold_left(fa : Self[A], seed : B, f : (B, A) -> B) -> B
+  fn[A, B] fold_right(fa : Self[A], seed : B, f : (A, B) -> B) -> B
+}
+
+///|
+// Keep `_x` prefix so beta-reduced folds that drop the element (`is_empty`, `length`) emit no `unused_value` warning.
+pub impl Foldable for Option[_] {
+  fn fold_left(fa, seed, f) {
+    match fa {
+      Some(_x) => f(seed, _x)
+      None => seed
+    }
+  }
+  fn fold_right(fa, seed, f) {
+    match fa {
+      Some(_x) => f(_x, seed)
+      None => seed
+    }
+  }
+}
+
+///|
+// Keep `_x` prefix so beta-reduced folds that drop the element (`is_empty`, `length`) emit no `unused_value` warning.
+pub impl[E] Foldable for Result[_, E] {
+  fn fold_left(fa, seed, f) {
+    match fa {
+      Ok(_x) => f(seed, _x)
+      Err(_) => seed
+    }
+  }
+  fn fold_right(fa, seed, f) {
+    match fa {
+      Ok(_x) => f(_x, seed)
+      Err(_) => seed
+    }
+  }
+}
+
+///|
+pub impl Foldable for Array[_] {
+  fn fold_left(fa, seed, f) {
+    let mut acc = seed
+    for i in 0..<fa.length() {
+      acc = f(acc, fa[i])
+    }
+    acc
+  }
+  fn fold_right(fa, seed, f) {
+    let mut acc = seed
+    let mut i = fa.length() - 1
+    while i >= 0 {
+      acc = f(fa[i], acc)
+      i = i - 1
+    }
+    acc
+  }
+}
+
+///|
+pub impl Foldable for FixedArray[_] {
+  fn fold_left(fa, seed, f) {
+    let mut acc = seed
+    for i in 0..<fa.length() {
+      acc = f(acc, fa[i])
+    }
+    acc
+  }
+  fn fold_right(fa, seed, f) {
+    let mut acc = seed
+    let mut i = fa.length() - 1
+    while i >= 0 {
+      acc = f(fa[i], acc)
+      i = i - 1
+    }
+    acc
+  }
+}
+
+///|
+pub impl Foldable for ReadOnlyArray[_] {
+  fn fold_left(fa, seed, f) {
+    let mut acc = seed
+    for i in 0..<fa.length() {
+      acc = f(acc, fa[i])
+    }
+    acc
+  }
+  fn fold_right(fa, seed, f) {
+    let mut acc = seed
+    let mut i = fa.length() - 1
+    while i >= 0 {
+      acc = f(fa[i], acc)
+      i = i - 1
+    }
+    acc
+  }
+}
+
+///|
+/// Left-folds every element of a `Foldable` container from `seed` using `f`
+/// (monomorphized per call-site constructor, with pre-specialized exports for
+/// `Option`, `Result`, `Array`, `FixedArray`, and `ReadOnlyArray`).
+#graft.monomorph
+#graft.specialize(
+  Option[_],
+  Result[_, E],
+  Array[_],
+  FixedArray[_],
+  ReadOnlyArray[_]
+)
+pub fn[F[_] : Foldable, A, B] fold(
+  fa : F[A],
+  seed : B,
+  f : (B, A) -> B,
+) -> B {
+  F::fold_left(fa, seed, f)
+}
+
+///|
+/// Right-folds every element of a `Foldable` container from `seed` using `f`
+/// (monomorphized per call-site constructor, with pre-specialized exports for
+/// `Option`, `Result`, `Array`, `FixedArray`, and `ReadOnlyArray`).
+#graft.monomorph
+#graft.specialize(
+  Option[_],
+  Result[_, E],
+  Array[_],
+  FixedArray[_],
+  ReadOnlyArray[_]
+)
+pub fn[F[_] : Foldable, A, B] fold_right(
+  fa : F[A],
+  seed : B,
+  f : (A, B) -> B,
+) -> B {
+  F::fold_right(fa, seed, f)
+}
+
+///|
+/// Returns `true` if `pred` holds for at least one element of `fa`
+/// (short-circuiting predicate evaluation once matched).
+#graft.monomorph
+#graft.specialize(
+  Option[_],
+  Result[_, E],
+  Array[_],
+  FixedArray[_],
+  ReadOnlyArray[_]
+)
+pub fn[F[_] : Foldable, A] any(fa : F[A], pred : (A) -> Bool) -> Bool {
+  F::fold_left(fa, false, fn(acc : Bool, x : A) -> Bool { acc || pred(x) })
+}
+
+///|
+/// Returns `true` if `pred` holds for every element of `fa`
+/// (short-circuiting predicate evaluation on the first mismatch).
+#graft.monomorph
+#graft.specialize(
+  Option[_],
+  Result[_, E],
+  Array[_],
+  FixedArray[_],
+  ReadOnlyArray[_]
+)
+pub fn[F[_] : Foldable, A] all(fa : F[A], pred : (A) -> Bool) -> Bool {
+  F::fold_left(fa, true, fn(acc : Bool, x : A) -> Bool { acc && pred(x) })
+}
+
+///|
+/// Returns `true` when `fa` contains zero elements.
+#graft.monomorph
+#graft.specialize(
+  Option[_],
+  Result[_, E],
+  Array[_],
+  FixedArray[_],
+  ReadOnlyArray[_]
+)
+pub fn[F[_] : Foldable, A] is_empty(fa : F[A]) -> Bool {
+  F::fold_left(fa, true, fn(_acc : Bool, _x : A) -> Bool { false })
+}
+
+///|
+/// Counts the number of elements contained in `fa`.
+#graft.monomorph
+#graft.specialize(
+  Option[_],
+  Result[_, E],
+  Array[_],
+  FixedArray[_],
+  ReadOnlyArray[_]
+)
+pub fn[F[_] : Foldable, A] length(fa : F[A]) -> Int {
+  F::fold_left(fa, 0, fn(acc : Int, _x : A) -> Int { acc + 1 })
+}
+
+///|
+/// Materializes every element of `fa` into a fresh `Array[A]` in left-to-right
+/// fold order.
+#graft.monomorph
+#graft.specialize(
+  Option[_],
+  Result[_, E],
+  Array[_],
+  FixedArray[_],
+  ReadOnlyArray[_]
+)
+pub fn[F[_] : Foldable, A] to_array(fa : F[A]) -> Array[A] {
+  F::fold_left(fa, ([] : Array[A]), fn(acc : Array[A], x : A) -> Array[A] {
+    acc.push(x)
+    acc
+  })
+}

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install graft_cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          moon install graft-lang/graft_cli@0.2.1 --bin "$HOME/.local/bin"
+          "$HOME/.local/bin/graft_cli" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Graft generate, check, and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          graft_cli gen --include-tests .
+          graft_cli check --deny-warn --target native
+          graft_cli test --target native
+
+      - name: MoonBit multi-target check & test
+        shell: bash
+        run: |
+          set -euo pipefail
+          moon check --deny-warn --target native
+          moon test --target native
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            moon check --deny-warn --target wasm-gc
+            moon check --deny-warn --target js
+          fi

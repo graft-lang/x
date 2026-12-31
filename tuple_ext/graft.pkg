@@ -1,0 +1,5 @@
+mbt_compat = "off"
+
+uses {
+  "graft-lang/std/tuple",
+}

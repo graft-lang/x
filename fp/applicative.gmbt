@@ -1,0 +1,86 @@
+///|
+/// Applicative unary type constructor (`Self[_]`) extending `Functor`,
+/// supporting pure lifting, function application, and closure-free binary lifting.
+///
+/// Implemented for `Option[_]` and `Result[_, E]`. Sequence containers
+/// (`Array`, `FixedArray`, `ReadOnlyArray`) intentionally omit `Applicative`
+/// because both Cartesian-product and element-wise zip are valid, conflicting
+/// interpretations under coherent trait resolution.
+pub(open) trait Applicative: Functor where Self[_] {
+  fn[A] pure(value : A) -> Self[A]
+  fn[A, B] ap(ff : Self[(A) -> B], fa : Self[A]) -> Self[B]
+  fn[A, B, C] lift2(fa : Self[A], fb : Self[B], f : (A, B) -> C) -> Self[C]
+}
+
+///|
+pub impl Applicative for Option[_] {
+  fn pure(value) {
+    Some(value)
+  }
+  fn ap(ff, fa) {
+    match (ff, fa) {
+      (Some(f), Some(a)) => Some(f(a))
+      _ => None
+    }
+  }
+  fn lift2(fa, fb, f) {
+    match (fa, fb) {
+      (Some(a), Some(b)) => Some(f(a, b))
+      _ => None
+    }
+  }
+}
+
+///|
+pub impl[E] Applicative for Result[_, E] {
+  fn pure(value) {
+    Ok(value)
+  }
+  fn ap(ff, fa) {
+    match (ff, fa) {
+      (Ok(f), Ok(a)) => Ok(f(a))
+      (Err(e), _) => Err(e)
+      (_, Err(e)) => Err(e)
+    }
+  }
+  fn lift2(fa, fb, f) {
+    match (fa, fb) {
+      (Ok(a), Ok(b)) => Ok(f(a, b))
+      (Err(e), _) => Err(e)
+      (_, Err(e)) => Err(e)
+    }
+  }
+}
+
+///|
+/// Lifts `value` into any `Applicative` context `F` (monomorphized per
+/// call-site constructor, with pre-specialized exports for `Option` and `Result`).
+#graft.monomorph
+#graft.specialize(Option[_], Result[_, E])
+#owned(value)
+pub fn[F[_] : Applicative, A] pure(value : A) -> F[A] {
+  F::pure(value)
+}
+
+///|
+/// Applies an effectful function `ff : F[(A) -> B]` to `fa : F[A]`
+/// (monomorphized per call-site constructor, with pre-specialized exports for
+/// `Option` and `Result`).
+#graft.monomorph
+#graft.specialize(Option[_], Result[_, E])
+pub fn[F[_] : Applicative, A, B] ap(ff : F[(A) -> B], fa : F[A]) -> F[B] {
+  F::ap(ff, fa)
+}
+
+///|
+/// Combines two `Applicative` values with a binary function `f` (monomorphized
+/// per call-site constructor, with pre-specialized exports for `Option` and `Result`).
+#graft.monomorph
+#graft.specialize(Option[_], Result[_, E])
+pub fn[F[_] : Applicative, A, B, C] lift2(
+  fa : F[A],
+  fb : F[B],
+  f : (A, B) -> C,
+) -> F[C] {
+  F::lift2(fa, fb, f)
+}

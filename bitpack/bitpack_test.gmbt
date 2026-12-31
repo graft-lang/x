@@ -1,0 +1,129 @@
+///|
+#derive(Eq, Debug)
+#@bitpack.bitpack
+priv struct Flags {
+  #@bitpack.bits(4)
+  version : UInt
+  urgent : Bool
+  #@bitpack.bits(12)
+  delta : Int
+}
+
+///|
+#derive(Eq, Debug)
+#@bitpack.bitpack(5, 6, 5)
+priv struct Rgb565(UInt, UInt, UInt)
+
+///|
+#derive(Eq, Debug)
+#@bitpack.bitpack(val=4)
+priv struct ValBit {
+  val : UInt
+  flag : Bool
+}
+
+///|
+test "x/bitpack: from_raw masks high dirty bits, sign-extends, supports tuple structs and val field" {
+  assert_eq(FlagsPacked::bit_width(), 17)
+  let orig : Flags = { version: 9U, urgent: true, delta: -42 }
+  let packed = FlagsPacked::pack(orig)
+  assert_eq(packed.version(), 9U)
+  assert_eq(packed.urgent(), true)
+  assert_eq(packed.delta(), -42)
+  assert_eq(packed.unpack(), orig)
+
+  // High dirty bits above bit 17 must be masked off in from_raw!
+  let dirty = FlagsPacked::from_raw(packed.raw() | 0xFFFF_FFFE_0000UL)
+  assert_eq(dirty, packed)
+  assert_eq(dirty.raw(), packed.raw())
+
+  let updated = packed.with_delta(123).with_urgent(false)
+  assert_eq(updated.delta(), 123)
+  assert_eq(updated.urgent(), false)
+  assert_eq(updated.version(), 9U)
+
+  // Tuple struct Rgb565
+  assert_eq(Rgb565Packed::bit_width(), 16)
+  let c = Rgb565(31U, 63U, 15U)
+  let cp = Rgb565Packed::pack(c)
+  assert_eq(cp.f0(), 31U)
+  assert_eq(cp.f1(), 63U)
+  assert_eq(cp.f2(), 15U)
+  assert_eq(cp.unpack(), c)
+  assert_eq(Rgb565Packed::from_raw(0xFFFF_FFFFUL).raw(), 0xFFFFUL)
+
+  // Field named `val` does not collide with generated updater parameter
+  let sb = ValBitPacked::pack({ val: 7U, flag: true })
+  assert_eq(sb.val(), 7U)
+  assert_eq(sb.flag(), true)
+  assert_eq(sb.with_val(12U).val(), 12U)
+  assert_eq(sb.unpack(), { val: 7U, flag: true })
+}
+
+///|
+#derive(Eq, Debug)
+#@bitpack.bitpack
+priv struct SignedPacket {
+  lo : Int16
+  #@bitpack.bits(4)
+  tag : UInt
+  hi : Int16
+}
+
+///|
+test "x/bitpack: full-width Int16 encode/decode E2E (offset 0 and shifted, negative and boundary values)" {
+  assert_eq(SignedPacketPacked::bit_width(), 36)
+  let cases : Array[SignedPacket] = [
+    { lo: Int16::from_int(0), tag: 0U, hi: Int16::from_int(0) },
+    { lo: Int16::from_int(-1), tag: 15U, hi: Int16::from_int(-1) },
+    { lo: Int16::from_int(-32768), tag: 5U, hi: Int16::from_int(32767) },
+    { lo: Int16::from_int(32767), tag: 10U, hi: Int16::from_int(-32768) },
+    { lo: Int16::from_int(-12345), tag: 7U, hi: Int16::from_int(23456) },
+  ]
+  for orig in cases {
+    let p = SignedPacketPacked::pack(orig)
+    assert_eq(p.lo(), orig.lo)
+    assert_eq(p.tag(), orig.tag)
+    assert_eq(p.hi(), orig.hi)
+    assert_eq(p.unpack(), orig)
+  }
+  let p0 = SignedPacketPacked::pack({
+    lo: Int16::from_int(-42),
+    tag: 3U,
+    hi: Int16::from_int(1000),
+  })
+  let p1 = p0.with_lo(Int16::from_int(32000)).with_hi(Int16::from_int(-30000))
+  assert_eq(p1.lo(), Int16::from_int(32000))
+  assert_eq(p1.tag(), 3U)
+  assert_eq(p1.hi(), Int16::from_int(-30000))
+  assert_eq(
+    SignedPacketPacked::from_raw(p1.raw() | 0xFFFF_FFF0_0000_0000UL),
+    p1,
+  )
+}
+
+///|
+#derive(Eq, Debug)
+#@bitpack.bitpack(self=0x4)
+priv struct SelfFieldBit {
+  self : UInt
+  active : Bool
+}
+
+///|
+test "x/bitpack: field named self and hex width override E2E" {
+  assert_eq(SelfFieldBitPacked::bit_width(), 5)
+  let orig : SelfFieldBit = { self: 11U, active: true }
+  let packed = SelfFieldBitPacked::pack(orig)
+  assert_eq(packed.self(), 11U)
+  assert_eq(packed.active(), true)
+  assert_eq(packed.unpack(), orig)
+  let updated = packed.with_self(3U).with_active(false)
+  assert_eq(updated.self(), 3U)
+  assert_eq(updated.active(), false)
+  assert_eq(updated.unpack(), { self: 3U, active: false })
+  let direct = SelfFieldBitPacked::new(7U, true)
+  assert_eq(direct.self(), 7U)
+}
+
+

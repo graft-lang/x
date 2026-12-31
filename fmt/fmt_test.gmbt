@@ -1,0 +1,91 @@
+///|
+#derive(Debug)
+priv struct PointInfo {
+  name : String
+  coords : Array[Int]
+}
+
+///|
+test "x/fmt: format!, write!, println!, eprintln!, float helper, {:#?}, and {expr:s}" {
+  // Compact float formatting via @fmt.write_float / @fmt.format_float
+  assert_eq(@fmt.format!("{:.2f}", 3.14159), "3.14")
+  assert_eq(@fmt.format!("{:+.2f}", 2.5), "+2.50")
+  assert_eq(@fmt.format!("{:+#08.1f}", 3.25), "+00003.3")
+  assert_eq(@fmt.format!("{:#.0f}", 0.0), "0.")
+  assert_eq(@fmt.format!("{:.2f}", -0.0), "-0.00")
+  assert_eq(@fmt.format!("{:.15f}", 1.5), "1.500000000000000")
+
+  // {:#?} pretty debug vs {:?} compact debug
+  let pt : PointInfo = { name: "origin", coords: [1, 2] }
+  let compact = @fmt.format!("{:?}", pt)
+  let pretty = @fmt.format!("{:#?}", pt)
+  assert_eq(compact.contains("\n"), false)
+  assert_true(pretty.contains("\n"))
+  assert_true(pretty.contains("origin"))
+
+  // {expr:s} zero-allocation direct StringBuilder writes
+  let sb = StringBuilder()
+  @fmt.write!(sb, "point={pt.name:s} count={}", pt.coords.length())
+  assert_eq(sb.to_string(), "point=origin count=2")
+
+  let tag = "ok"
+  let sb2 = StringBuilder()
+  @fmt.write!(sb2, "[{tag:s}] {0:04x}", 255)
+  assert_eq(sb2.to_string(), "[ok] 00ff")
+
+  // Float edge cases: -Infinity, prec=0 on >= 2^53, 0.9999... carry-out
+  assert_eq(@fmt.format!("{:+.2f}", -1.0 / 0.0), "-Infinity")
+  assert_eq(@fmt.format!("{:.0f}", 9007199254740992.0), "9007199254740992")
+  assert_eq(@fmt.format!("{:#.0f}", 9007199254740992.0), "9007199254740992.")
+  assert_eq(@fmt.format!("{:.15f}", 0.9999999999999999), "1.000000000000000")
+
+  // Unified inline capture works alongside explicit labeled args regardless of specifier
+  let host = "api"
+  assert_eq(@fmt.format!("{host} port={port}", port=8080), "api port=8080")
+
+  // println! & eprintln! typecheck cleanly
+  let pfn : () -> Unit = fn() {
+    @fmt.println!("hello {tag:s} {:.1f}", 1.25)
+    @fmt.eprintln!("warn: {:#?}", pt)
+  }
+  ignore(pfn)
+}
+
+///|
+test "x/fmt: special fill chars, +NaN, zero-padded NaN/Infinity, and 1-tuple {:#?} E2E" {
+  // Fill characters ', ", {, }, :
+  assert_eq(@fmt.format!("{:'<5}", "a"), "a''''")
+  assert_eq(@fmt.format!("{:\">5}", "a"), "\"\"\"\"a")
+  assert_eq(@fmt.format!("{:{^5}", "a"), "{{a{{")
+  assert_eq(@fmt.format!("{:}>5}", "a"), "}}}}a")
+  assert_eq(@fmt.format!("{::>5}", "a"), "::::a")
+  let n = 7
+  assert_eq(@fmt.format!("{Int::abs(-n)::>4}"), ":::7")
+  assert_eq(@fmt.format!("{n:'<4}"), "7'''")
+
+  // +NaN must not emit "+NaN", and zero-padded non-finite floats must space-pad
+  let nan = 0.0 / 0.0
+  let pos_inf = 1.0 / 0.0
+  let neg_inf = -1.0 / 0.0
+  assert_eq(@fmt.format!("{:+}", nan), "NaN")
+  assert_eq(@fmt.format!("{:+06}", nan), "   NaN")
+  assert_eq(@fmt.format!("{:06.2f}", nan), "   NaN")
+  assert_eq(@fmt.format!("{:012.2f}", neg_inf), "   -Infinity")
+  assert_eq(@fmt.format!("{:+012.2f}", pos_inf), "   +Infinity")
+  assert_eq(@fmt.format!("{:012.2f}", pos_inf), "    Infinity")
+  assert_eq(@fmt.format!("{:012}", neg_inf), "   -Infinity")
+
+  // Trailing comma before ')' in {:#?} has no blank indented line
+  let one : SingletonDebug = SingletonDebug(1)
+  assert_eq(@fmt.format!("{:#?}", one), "(\n  1,\n)")
+}
+
+///|
+priv struct SingletonDebug(Int)
+
+///|
+impl Debug for SingletonDebug with to_repr(self) {
+  Repr::literal("(\{self.0},)")
+}
+
+

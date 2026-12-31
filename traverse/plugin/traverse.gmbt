@@ -1,0 +1,2545 @@
+///|
+fn is_ascii_upper_tr(cu : Int) -> Bool {
+  cu >= 0x41 && cu <= 0x5a
+}
+
+///|
+fn is_ascii_lower_tr(cu : Int) -> Bool {
+  cu >= 0x61 && cu <= 0x7a
+}
+
+///|
+fn is_ascii_digit_tr(cu : Int) -> Bool {
+  cu >= 0x30 && cu <= 0x39
+}
+
+///|
+fn type_to_snake(name : String) -> String {
+  let len = name.length()
+  let buf = StringBuilder()
+  let mut prev_is_sep = true
+  let mut i = 0
+  while i < len {
+    let cu = name.code_unit_at(i).to_int()
+    if cu == 0x5f {
+      if !prev_is_sep {
+        buf.write_char('_')
+        prev_is_sep = true
+      }
+      i += 1
+      continue
+    }
+    if is_ascii_upper_tr(cu) {
+      let prev_lower_or_digit = i > 0 &&
+        (
+          is_ascii_lower_tr(name.code_unit_at(i - 1).to_int()) ||
+          is_ascii_digit_tr(name.code_unit_at(i - 1).to_int())
+        )
+      let next_is_lower = i + 1 < len &&
+        is_ascii_lower_tr(name.code_unit_at(i + 1).to_int())
+      let prev_is_upper = i > 0 &&
+        is_ascii_upper_tr(name.code_unit_at(i - 1).to_int())
+      if !prev_is_sep && (prev_lower_or_digit || (prev_is_upper && next_is_lower)) {
+        buf.write_char('_')
+      }
+      buf.write_char((cu + 32).unsafe_to_char())
+      prev_is_sep = false
+      i += 1
+    } else {
+      i = @elab.write_utf16_scalar(buf, name, i)
+      prev_is_sep = false
+    }
+  }
+  let res = buf.to_string()
+  if res.is_empty() { "node" } else { res }
+}
+
+///|
+fn sanitize_pkg_slug(pkg : String) -> String {
+  let buf = StringBuilder()
+  let mut prev_sep = true
+  let mut i = 0
+  let len = pkg.length()
+  while i < len {
+    let cu = pkg.code_unit_at(i).to_int()
+    if is_ascii_lower_tr(cu) || is_ascii_digit_tr(cu) {
+      buf.write_char(cu.unsafe_to_char())
+      prev_sep = false
+      i += 1
+    } else if is_ascii_upper_tr(cu) {
+      buf.write_char((cu + 32).unsafe_to_char())
+      prev_sep = false
+      i += 1
+    } else {
+      if !prev_sep {
+        buf.write_char('_')
+        prev_sep = true
+      }
+      i += if cu >= 0xd800 && cu <= 0xdbff && i + 1 < len { 2 } else { 1 }
+    }
+  }
+  let raw = buf.to_string()
+  let mut end = raw.length()
+  while end > 0 && raw.code_unit_at(end - 1).to_int() == 0x5f {
+    end -= 1
+  }
+  if end == 0 {
+    "pkg"
+  } else {
+    raw.clamped_view(start=0, end~).to_owned()
+  }
+}
+
+///|
+fn adt_key(pkg : String, name : String, root_pkg : String) -> String {
+  if pkg.is_empty() || pkg == root_pkg {
+    name
+  } else {
+    "\{pkg}::\{name}"
+  }
+}
+
+///|
+fn type_ref_key(tr : @elab.TypeRef, root_pkg : String) -> String {
+  adt_key(tr.pkg, tr.name, root_pkg)
+}
+
+///|
+fn is_core_pkg_tr(pkg : String) -> Bool {
+  pkg.is_empty() || pkg.has_prefix("moonbitlang/core/")
+}
+
+///|
+fn is_builtin_non_adt(tr : @elab.TypeRef) -> Bool {
+  if !is_core_pkg_tr(tr.pkg) {
+    return false
+  }
+  match tr.name {
+    "Unit"
+    | "Bool"
+    | "Byte"
+    | "Char"
+    | "Int"
+    | "Int16"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt16"
+    | "UInt32"
+    | "UInt64"
+    | "Float"
+    | "Double"
+    | "String"
+    | "Bytes"
+    | "StringView"
+    | "BytesView"
+    | "StringBuilder"
+    | "Hasher"
+    | "Error"
+    | "SourceLoc"
+    | "ArgsLoc"
+    | "Option"
+    | "Result"
+    | "Array"
+    | "FixedArray"
+    | "ReadOnlyArray"
+    | "ArrayView"
+    | "Map"
+    | "Set" => true
+    _ => false
+  }
+}
+
+///|
+fn parse_nonneg_int(s : String) -> Int? {
+  let t = s.trim().to_owned()
+  if t.is_empty() {
+    return None
+  }
+  let mut acc = 0
+  for i in 0..<t.length() {
+    let cu = t.code_unit_at(i).to_int()
+    if !is_ascii_digit_tr(cu) {
+      return None
+    }
+    let d = cu - 0x30
+    if acc > (2147483647 - d) / 10 {
+      return None
+    }
+    acc = acc * 10 + d
+  }
+  Some(acc)
+}
+
+///|
+fn is_int_like_arg(s : String) -> Bool {
+  let t = s.trim().to_owned()
+  if t.is_empty() {
+    return false
+  }
+  let mut start = 0
+  let c0 = t.code_unit_at(0).to_int()
+  if c0 == 0x2d || c0 == 0x2b {
+    if t.length() == 1 {
+      return false
+    }
+    start = 1
+  }
+  for i in start..<t.length() {
+    if !is_ascii_digit_tr(t.code_unit_at(i).to_int()) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn validate_adt_attrs(
+  ctx : @elab.DeclCtx,
+  adt : @elab.AdtView,
+) -> Unit raise @elab.ElabFail {
+  match adt {
+    Enum(e) =>
+      for v in e.variants {
+        for a in v.attrs {
+          if a.name == "skip" {
+            if !a.args.raw.trim().is_empty() {
+              ctx.fail(
+                "#@traverse.skip does not accept arguments on variant '\{v.name}'",
+                span=a.span,
+              )
+            }
+          } else if a.name == "bind" {
+            if a.args.raw.trim().is_empty() {
+              ctx.fail(
+                "#@traverse.bind(...) requires at least one field index or label on variant '\{v.name}'",
+                span=a.span,
+              )
+            }
+            let parts = a.args.split_top_level(",")
+            if parts.is_empty() {
+              ctx.fail(
+                "#@traverse.bind(...) requires at least one field index or label on variant '\{v.name}'",
+                span=a.span,
+              )
+            }
+            for p in parts {
+              let raw = p.raw.trim().to_owned()
+              if raw.is_empty() {
+                ctx.fail(
+                  "#@traverse.bind(...): empty argument on variant '\{v.name}'",
+                  span=p.span,
+                )
+              }
+              if is_int_like_arg(raw) {
+                match parse_nonneg_int(raw) {
+                  Some(idx) if idx >= 0 && idx < v.fields.length() => ()
+                  Some(idx) =>
+                    ctx.fail(
+                      "#@traverse.bind(...): field index \{idx} out of range for variant '\{v.name}' (has \{v.fields.length()} field(s))",
+                      span=p.span,
+                    )
+                  None =>
+                    ctx.fail(
+                      "#@traverse.bind(...): invalid or out-of-range field index '\{raw}' on variant '\{v.name}'",
+                      span=p.span,
+                    )
+                }
+              } else {
+                let mut found = false
+                for f in v.fields {
+                  if f.label is Some(lbl) && lbl == raw {
+                    found = true
+                    break
+                  }
+                }
+                if !found {
+                  ctx.fail(
+                    "#@traverse.bind(...): unknown field label '\{raw}' on variant '\{v.name}'",
+                    span=p.span,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    Struct(s) =>
+      for f in s.fields {
+        for a in f.attrs {
+          if a.name == "skip" {
+            if !a.args.raw.trim().is_empty() {
+              ctx.fail(
+                "#@traverse.skip does not accept arguments on field '\{f.name}'",
+                span=a.span,
+              )
+            }
+          } else if a.name == "bind" {
+            ctx.fail(
+              "#@traverse.bind(...) only applies to enum variants (use #@traverse.skip on struct field '\{f.name}')",
+              span=a.span,
+            )
+          }
+        }
+      }
+    TupleStruct(_)
+    | Newtype(..)
+    | OpaqueSealed(_)
+    | RejectedSkolem(_)
+    | RejectedMeta(_)
+    | NotFound(_) => ()
+  }
+}
+
+///|
+fn parse_variant_bind_set(
+  attrs : Array[@elab.AttrView],
+) -> (Map[String, Bool], Map[Int, Bool]) {
+  let by_label : Map[String, Bool] = Map([])
+  let by_index : Map[Int, Bool] = Map([])
+  for a in attrs {
+    if a.name == "bind" {
+      let parts = a.args.split_top_level(",")
+      for p in parts {
+        let raw = p.raw.trim().to_owned()
+        if raw.is_empty() {
+          continue
+        }
+        match parse_nonneg_int(raw) {
+          Some(idx) => by_index[idx] = true
+          None => by_label[raw] = true
+        }
+      }
+    }
+  }
+  (by_label, by_index)
+}
+
+///|
+fn has_skip_attr(attrs : Array[@elab.AttrView]) -> Bool {
+  @elab.find_attr(attrs, "skip") is Some(_)
+}
+
+///|
+fn is_variant_field_bound(
+  idx : Int,
+  label : String?,
+  by_label : Map[String, Bool],
+  by_index : Map[Int, Bool],
+) -> Bool {
+  if by_index.contains(idx) {
+    return true
+  }
+  match label {
+    Some(l) => by_label.contains(l)
+    None => false
+  }
+}
+
+///|
+fn collect_named_refs_in_ty(
+  ty : @elab.Ty,
+  out : Array[@elab.TypeRef],
+) -> Unit {
+  match ty {
+    Option(inner) => collect_named_refs_in_ty(inner, out)
+    Tuple(elems) =>
+      for e in elems {
+        collect_named_refs_in_ty(e, out)
+      }
+    NamedTuple(fields) =>
+      for f in fields {
+        collect_named_refs_in_ty(f.1, out)
+      }
+    Named(tr, args) => {
+      if !is_builtin_non_adt(tr) {
+        out.push(tr)
+      }
+      for a in args {
+        collect_named_refs_in_ty(a, out)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn collect_adt_child_refs(adt : @elab.AdtView) -> Array[@elab.TypeRef] {
+  let out : Array[@elab.TypeRef] = []
+  match adt {
+    Enum(e) =>
+      for v in e.variants {
+        if has_skip_attr(v.attrs) {
+          continue
+        }
+        let (by_lbl, by_idx) = parse_variant_bind_set(v.attrs)
+        for fi, f in v.fields {
+          if !is_variant_field_bound(fi, f.label, by_lbl, by_idx) {
+            collect_named_refs_in_ty(f.ty, out)
+          }
+        }
+      }
+    Struct(s) =>
+      for f in s.fields {
+        if !has_skip_attr(f.attrs) {
+          collect_named_refs_in_ty(f.ty, out)
+        }
+      }
+    TupleStruct(ts) =>
+      for fty in ts.fields {
+        collect_named_refs_in_ty(fty, out)
+      }
+    Newtype(inner_ty~, ..) => collect_named_refs_in_ty(inner_ty, out)
+    OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) => ()
+  }
+  out
+}
+
+///|
+fn is_supported_generic_container(tr : @elab.TypeRef, arg_count : Int) -> Bool {
+  if !is_core_pkg_tr(tr.pkg) {
+    return false
+  }
+  match (tr.name, arg_count) {
+    (
+      "Array"
+      | "FixedArray"
+      | "ReadOnlyArray"
+      | "ArrayView"
+      | "Set"
+      | "Option",
+      1,
+    ) => true
+    ("Result" | "Map", 2) => true
+    _ => false
+  }
+}
+
+///|
+/// Checks whether `ty` can statically reach any type in `reaches`.
+fn ty_reaches_target(
+  ty : @elab.Ty,
+  root_pkg : String,
+  reaches : Map[String, Bool],
+) -> Bool {
+  match ty {
+    Option(inner) => ty_reaches_target(inner, root_pkg, reaches)
+    Tuple(elems) => {
+      for e in elems {
+        if ty_reaches_target(e, root_pkg, reaches) {
+          return true
+        }
+      }
+      false
+    }
+    NamedTuple(fields) => {
+      for f in fields {
+        if ty_reaches_target(f.1, root_pkg, reaches) {
+          return true
+        }
+      }
+      false
+    }
+    Named(
+      {
+        pkg,
+        name: "Array" | "FixedArray" | "ReadOnlyArray" | "ArrayView" | "Set" | "Option",
+      },
+      [inner],
+    ) if is_core_pkg_tr(pkg) => ty_reaches_target(inner, root_pkg, reaches)
+    Named({ pkg, name: "Result" }, [ok, err]) if is_core_pkg_tr(pkg) =>
+      ty_reaches_target(ok, root_pkg, reaches) ||
+      ty_reaches_target(err, root_pkg, reaches)
+    Named({ pkg, name: "Map" }, [k, v]) if is_core_pkg_tr(pkg) =>
+      ty_reaches_target(k, root_pkg, reaches) ||
+      ty_reaches_target(v, root_pkg, reaches)
+    Named(tr, _) => reaches.get(type_ref_key(tr, root_pkg)).unwrap_or(false)
+    _ => false
+  }
+}
+
+///|
+/// Conservative reachability check that also propagates through arbitrary
+/// generic wrapper type arguments (e.g. `Spanned[Expr]`) so unsupported generic
+/// wrappers reaching the target are diagnosed instead of silently skipped.
+fn ty_may_reach_target(
+  ty : @elab.Ty,
+  root_pkg : String,
+  may_reach : Map[String, Bool],
+) -> Bool {
+  match ty {
+    Option(inner) => ty_may_reach_target(inner, root_pkg, may_reach)
+    Tuple(elems) => {
+      for e in elems {
+        if ty_may_reach_target(e, root_pkg, may_reach) {
+          return true
+        }
+      }
+      false
+    }
+    NamedTuple(fields) => {
+      for f in fields {
+        if ty_may_reach_target(f.1, root_pkg, may_reach) {
+          return true
+        }
+      }
+      false
+    }
+    Named(tr, args) => {
+      if may_reach.get(type_ref_key(tr, root_pkg)).unwrap_or(false) {
+        return true
+      }
+      for a in args {
+        if ty_may_reach_target(a, root_pkg, may_reach) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn adt_may_reach_field(
+  adt : @elab.AdtView,
+  root_pkg : String,
+  may_reach : Map[String, Bool],
+) -> Bool {
+  match adt {
+    Enum(e) => {
+      for v in e.variants {
+        if has_skip_attr(v.attrs) {
+          continue
+        }
+        let (by_lbl, by_idx) = parse_variant_bind_set(v.attrs)
+        for fi, f in v.fields {
+          if !is_variant_field_bound(fi, f.label, by_lbl, by_idx) &&
+            ty_may_reach_target(f.ty, root_pkg, may_reach) {
+            return true
+          }
+        }
+      }
+      false
+    }
+    Struct(s) => {
+      for f in s.fields {
+        if !has_skip_attr(f.attrs) &&
+          ty_may_reach_target(f.ty, root_pkg, may_reach) {
+          return true
+        }
+      }
+      false
+    }
+    TupleStruct(ts) => {
+      for fty in ts.fields {
+        if ty_may_reach_target(fty, root_pkg, may_reach) {
+          return true
+        }
+      }
+      false
+    }
+    Newtype(inner_ty~, ..) => ty_may_reach_target(inner_ty, root_pkg, may_reach)
+    OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) => false
+  }
+}
+
+///|
+fn diagnose_unsupported_generic_ty(
+  ctx : @elab.DeclCtx,
+  ty : @elab.Ty,
+  root_pkg : String,
+  root_name : String,
+  may_reach : Map[String, Bool],
+  span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  match ty {
+    Option(inner) =>
+      diagnose_unsupported_generic_ty(
+        ctx, inner, root_pkg, root_name, may_reach, span,
+      )
+    Tuple(elems) =>
+      for e in elems {
+        diagnose_unsupported_generic_ty(
+          ctx, e, root_pkg, root_name, may_reach, span,
+        )
+      }
+    NamedTuple(fields) =>
+      for f in fields {
+        diagnose_unsupported_generic_ty(
+          ctx,
+          f.1,
+          root_pkg,
+          root_name,
+          may_reach,
+          span,
+        )
+      }
+    Named(tr, args) if !args.is_empty() =>
+      if is_supported_generic_container(tr, args.length()) {
+        for a in args {
+          diagnose_unsupported_generic_ty(
+            ctx, a, root_pkg, root_name, may_reach, span,
+          )
+        }
+      } else {
+        for a in args {
+          if ty_may_reach_target(a, root_pkg, may_reach) {
+            ctx.fail(
+              "#@traverse.traverse does not yet support generic wrapper '\{ty.to_source()}' reaching target '\{root_name}' (mark the field or variant with #@traverse.skip or #@traverse.bind to exclude it)",
+              span~,
+            )
+          }
+        }
+      }
+    _ => ()
+  }
+}
+
+///|
+fn diagnose_adt_unsupported_generics(
+  ctx : @elab.DeclCtx,
+  adt : @elab.AdtView,
+  root_pkg : String,
+  root_name : String,
+  may_reach : Map[String, Bool],
+  fallback_span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  match adt {
+    Enum(e) =>
+      for v in e.variants {
+        if has_skip_attr(v.attrs) {
+          continue
+        }
+        let (by_lbl, by_idx) = parse_variant_bind_set(v.attrs)
+        for fi, f in v.fields {
+          if !is_variant_field_bound(fi, f.label, by_lbl, by_idx) {
+            diagnose_unsupported_generic_ty(
+              ctx,
+              f.ty,
+              root_pkg,
+              root_name,
+              may_reach,
+              f.span,
+            )
+          }
+        }
+      }
+    Struct(s) =>
+      for f in s.fields {
+        if !has_skip_attr(f.attrs) {
+          diagnose_unsupported_generic_ty(
+            ctx,
+            f.ty,
+            root_pkg,
+            root_name,
+            may_reach,
+            f.span,
+          )
+        }
+      }
+    TupleStruct(ts) =>
+      for fty in ts.fields {
+        diagnose_unsupported_generic_ty(
+          ctx,
+          fty,
+          root_pkg,
+          root_name,
+          may_reach,
+          ts.span,
+        )
+      }
+    Newtype(inner_ty~, span~, ..) =>
+      diagnose_unsupported_generic_ty(
+        ctx, inner_ty, root_pkg, root_name, may_reach, span,
+      )
+    OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) =>
+      ignore(fallback_span)
+  }
+}
+
+///|
+fn tuple_quote_tr(parts : Array[@elab.Quote]) -> @elab.Quote {
+  if parts.length() == 1 {
+    let p0 = parts[0]
+    @graft.quote! { ($p0,) }
+  } else {
+    @graft.quote! { ($*(parts, ", ")) }
+  }
+}
+
+///|
+fn adt_ident_in_tr(
+  pkg : String,
+  name : String,
+  root_pkg : String,
+) -> @elab.Ident {
+  if pkg.is_empty() || pkg == root_pkg {
+    @elab.Ident::raw(name)
+  } else {
+    @elab.Ident::pkg(pkg, name)
+  }
+}
+
+///|
+fn adt_type_params_tr(adt : @elab.AdtView) -> Array[String] {
+  match adt {
+    Enum(e) => e.type_params
+    Struct(s) => s.type_params
+    TupleStruct(ts) => ts.type_params
+    Newtype(type_params~, ..) => type_params
+    OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) => []
+  }
+}
+
+///|
+fn adt_has_reaching_field(
+  adt : @elab.AdtView,
+  root_pkg : String,
+  reaches : Map[String, Bool],
+) -> Bool {
+  match adt {
+    Enum(e) => {
+      for v in e.variants {
+        if has_skip_attr(v.attrs) {
+          continue
+        }
+        let (by_lbl, by_idx) = parse_variant_bind_set(v.attrs)
+        for fi, f in v.fields {
+          if !is_variant_field_bound(fi, f.label, by_lbl, by_idx) &&
+            ty_reaches_target(f.ty, root_pkg, reaches) {
+            return true
+          }
+        }
+      }
+      false
+    }
+    Struct(s) => {
+      for f in s.fields {
+        if !has_skip_attr(f.attrs) && ty_reaches_target(f.ty, root_pkg, reaches) {
+          return true
+        }
+      }
+      false
+    }
+    TupleStruct(ts) => {
+      for fty in ts.fields {
+        if ty_reaches_target(fty, root_pkg, reaches) {
+          return true
+        }
+      }
+      false
+    }
+    Newtype(inner_ty~, ..) => ty_reaches_target(inner_ty, root_pkg, reaches)
+    OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) => false
+  }
+}
+
+///|
+fn adt_name_and_ty(adt : @elab.AdtView, root_pkg : String) -> (String, @elab.Ty) {
+  match adt {
+    Enum(e) => (e.name, e.self_ty_in(root_pkg))
+    Struct(s) => (s.name, s.self_ty_in(root_pkg))
+    TupleStruct(ts) => (ts.name, ts.self_ty_in(root_pkg))
+    Newtype(name~, pkg~, type_params~, ..) => {
+      let p = if pkg == root_pkg { "" } else { pkg }
+      let args : Array[@elab.Ty] = type_params.map(fn(tp) { @elab.Ty::Param(tp) })
+      (name, @elab.Ty::Named(@elab.TypeRef::new(p, name), args))
+    }
+    OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) =>
+      ("", Prim(Unit))
+  }
+}
+
+///|
+fn helper_fn_name(
+  prefix : String,
+  root_snake : String,
+  target_key : String,
+  root_key : String,
+  helper_suffixes : Map[String, String],
+) -> String {
+  if target_key == root_key {
+    "\{prefix}_\{root_snake}"
+  } else {
+    let suffix = helper_suffixes
+      .get(target_key)
+      .unwrap_or(type_to_snake(target_key))
+    "\{prefix}_\{root_snake}_in_\{suffix}"
+  }
+}
+
+///|
+fn unwrap_core_option_ty(ty : @elab.Ty) -> @elab.Ty? {
+  match ty {
+    Option(inner) => Some(inner)
+    Named({ pkg, name: "Option" }, [inner]) if is_core_pkg_tr(pkg) =>
+      Some(inner)
+    _ => None
+  }
+}
+
+///|
+fn emit_visit_ty(
+  expr_q : @elab.Quote,
+  ty : @elab.Ty,
+  root_pkg : String,
+  root_key : String,
+  root_snake : String,
+  reaches : Map[String, Bool],
+  adt_names : Map[String, String],
+  scope : @elab.ScopeId,
+  depth : Int,
+) -> @elab.Quote {
+  if !ty_reaches_target(ty, root_pkg, reaches) {
+    return @graft.quote! { () }
+  }
+  if unwrap_core_option_ty(ty) is Some(inner) {
+    let v_id = @elab.Ident::hygienic("__tr_opt_\{depth}", scope)
+    let inner_stmt = emit_visit_ty(
+      @graft.quote! { $v_id },
+      inner,
+      root_pkg,
+      root_key,
+      root_snake,
+      reaches,
+      adt_names,
+      scope,
+      depth + 1,
+    )
+    return @graft.quote! {
+      match $expr_q {
+        Some($v_id) => $inner_stmt
+        None => ()
+      }
+    }
+  }
+  match ty {
+    Named(
+      { pkg, name: "Array" | "FixedArray" | "ReadOnlyArray" | "ArrayView" | "Set" },
+      [inner],
+    ) if is_core_pkg_tr(pkg) => {
+      let el_id = @elab.Ident::hygienic("__tr_el_\{depth}", scope)
+      let inner_stmt = emit_visit_ty(
+        @graft.quote! { $el_id },
+        inner,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      @graft.quote! {
+        for $el_id in $expr_q {
+          $inner_stmt
+        }
+      }
+    }
+    Named({ pkg, name: "Map" }, [k, v]) if is_core_pkg_tr(pkg) => {
+      let k_r = ty_reaches_target(k, root_pkg, reaches)
+      let v_r = ty_reaches_target(v, root_pkg, reaches)
+      let k_id = @elab.Ident::hygienic("__tr_mk_\{depth}", scope)
+      let v_id = @elab.Ident::hygienic("__tr_mv_\{depth}", scope)
+      if k_r && v_r {
+        let k_stmt = emit_visit_ty(
+          @graft.quote! { $k_id },
+          k,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        let v_stmt = emit_visit_ty(
+          @graft.quote! { $v_id },
+          v,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! {
+          for $k_id, $v_id in $expr_q {
+            $k_stmt
+            $v_stmt
+          }
+        }
+      } else if k_r {
+        let k_stmt = emit_visit_ty(
+          @graft.quote! { $k_id },
+          k,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! {
+          for $k_id, _ in $expr_q {
+            $k_stmt
+          }
+        }
+      } else {
+        let v_stmt = emit_visit_ty(
+          @graft.quote! { $v_id },
+          v,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! {
+          for _, $v_id in $expr_q {
+            $v_stmt
+          }
+        }
+      }
+    }
+    Named({ pkg, name: "Result" }, [ok, err]) if is_core_pkg_tr(pkg) => {
+      let ok_r = ty_reaches_target(ok, root_pkg, reaches)
+      let err_r = ty_reaches_target(err, root_pkg, reaches)
+      let ok_id = @elab.Ident::hygienic("__tr_ok_\{depth}", scope)
+      let err_id = @elab.Ident::hygienic("__tr_err_\{depth}", scope)
+      let ok_arm = if ok_r {
+        let s = emit_visit_ty(
+          @graft.quote! { $ok_id },
+          ok,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! { Ok($ok_id) => $s }
+      } else {
+        @graft.quote! { Ok(_) => () }
+      }
+      let err_arm = if err_r {
+        let s = emit_visit_ty(
+          @graft.quote! { $err_id },
+          err,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! { Err($err_id) => $s }
+      } else {
+        @graft.quote! { Err(_) => () }
+      }
+      @graft.quote! {
+        match $expr_q {
+          $ok_arm
+          $err_arm
+        }
+      }
+    }
+    Tuple(elems) => {
+      let pats : Array[@elab.Quote] = []
+      let stmts : Array[@elab.Quote] = []
+      for i, e in elems {
+        if ty_reaches_target(e, root_pkg, reaches) {
+          let tid = @elab.Ident::hygienic("__tr_t_\{depth}_\{i}", scope)
+          pats.push(@graft.quote! { $tid })
+          stmts.push(
+            emit_visit_ty(
+              @graft.quote! { $tid },
+              e,
+              root_pkg,
+              root_key,
+              root_snake,
+              reaches,
+              adt_names,
+              scope,
+              depth + 1,
+            ),
+          )
+        } else {
+          pats.push(@graft.quote! { _ })
+        }
+      }
+      let pat_tup = tuple_quote_tr(pats)
+      @graft.quote! {
+        {
+          let $pat_tup = $expr_q
+          $*(stmts, "\n")
+        }
+      }
+    }
+    NamedTuple(fields) => {
+      let nt_id = @elab.Ident::hygienic("__tr_nt_\{depth}", scope)
+      let stmts : Array[@elab.Quote] = []
+      for f in fields {
+        let (fname, fty) = f
+        if ty_reaches_target(fty, root_pkg, reaches) {
+          let fid = @elab.Ident::raw(fname)
+          stmts.push(
+            emit_visit_ty(
+              @graft.quote! { $nt_id.$fid },
+              fty,
+              root_pkg,
+              root_key,
+              root_snake,
+              reaches,
+              adt_names,
+              scope,
+              depth + 1,
+            ),
+          )
+        }
+      }
+      if stmts.is_empty() {
+        @graft.quote! { () }
+      } else {
+        @graft.quote! {
+          {
+            let $nt_id = $expr_q
+            $*(stmts, "\n")
+          }
+        }
+      }
+    }
+    Named(tr, _) => {
+      let k = type_ref_key(tr, root_pkg)
+      let fn_id = @elab.Ident::raw(
+        helper_fn_name("visit", root_snake, k, root_key, adt_names),
+      )
+      @graft.quote! { $fn_id($expr_q, f) }
+    }
+    _ => @graft.quote! { () }
+  }
+}
+
+///|
+fn emit_any_ty(
+  expr_q : @elab.Quote,
+  ty : @elab.Ty,
+  root_pkg : String,
+  root_key : String,
+  root_snake : String,
+  reaches : Map[String, Bool],
+  adt_names : Map[String, String],
+  scope : @elab.ScopeId,
+  depth : Int,
+) -> @elab.Quote {
+  if !ty_reaches_target(ty, root_pkg, reaches) {
+    return @graft.quote! { false }
+  }
+  if unwrap_core_option_ty(ty) is Some(inner) {
+    let v_id = @elab.Ident::hygienic("__tr_opt_\{depth}", scope)
+    let inner_e = emit_any_ty(
+      @graft.quote! { $v_id },
+      inner,
+      root_pkg,
+      root_key,
+      root_snake,
+      reaches,
+      adt_names,
+      scope,
+      depth + 1,
+    )
+    return @graft.quote! {
+      match $expr_q {
+        Some($v_id) => $inner_e
+        None => false
+      }
+    }
+  }
+  match ty {
+    Named(
+      { pkg, name: "Array" | "FixedArray" | "ReadOnlyArray" | "ArrayView" | "Set" },
+      [inner],
+    ) if is_core_pkg_tr(pkg) => {
+      let el_id = @elab.Ident::hygienic("__tr_el_\{depth}", scope)
+      let found_id = @elab.Ident::hygienic("__tr_found_\{depth}", scope)
+      let inner_e = emit_any_ty(
+        @graft.quote! { $el_id },
+        inner,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      @graft.quote! {
+        {
+          let mut $found_id = false
+          for $el_id in $expr_q {
+            if $inner_e {
+              $found_id = true
+              break
+            }
+          }
+          $found_id
+        }
+      }
+    }
+    Named({ pkg, name: "Map" }, [k, v]) if is_core_pkg_tr(pkg) => {
+      let k_r = ty_reaches_target(k, root_pkg, reaches)
+      let v_r = ty_reaches_target(v, root_pkg, reaches)
+      let k_id = @elab.Ident::hygienic("__tr_mk_\{depth}", scope)
+      let v_id = @elab.Ident::hygienic("__tr_mv_\{depth}", scope)
+      let found_id = @elab.Ident::hygienic("__tr_found_\{depth}", scope)
+      if k_r && v_r {
+        let k_e = emit_any_ty(
+          @graft.quote! { $k_id },
+          k,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        let v_e = emit_any_ty(
+          @graft.quote! { $v_id },
+          v,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! {
+          {
+            let mut $found_id = false
+            for $k_id, $v_id in $expr_q {
+              if $k_e || $v_e {
+                $found_id = true
+                break
+              }
+            }
+            $found_id
+          }
+        }
+      } else if k_r {
+        let k_e = emit_any_ty(
+          @graft.quote! { $k_id },
+          k,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! {
+          {
+            let mut $found_id = false
+            for $k_id, _ in $expr_q {
+              if $k_e {
+                $found_id = true
+                break
+              }
+            }
+            $found_id
+          }
+        }
+      } else {
+        let v_e = emit_any_ty(
+          @graft.quote! { $v_id },
+          v,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! {
+          {
+            let mut $found_id = false
+            for _, $v_id in $expr_q {
+              if $v_e {
+                $found_id = true
+                break
+              }
+            }
+            $found_id
+          }
+        }
+      }
+    }
+    Named({ pkg, name: "Result" }, [ok, err]) if is_core_pkg_tr(pkg) => {
+      let ok_id = @elab.Ident::hygienic("__tr_ok_\{depth}", scope)
+      let err_id = @elab.Ident::hygienic("__tr_err_\{depth}", scope)
+      let ok_arm = if ty_reaches_target(ok, root_pkg, reaches) {
+        let e = emit_any_ty(
+          @graft.quote! { $ok_id },
+          ok,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! { Ok($ok_id) => $e }
+      } else {
+        @graft.quote! { Ok(_) => false }
+      }
+      let err_arm = if ty_reaches_target(err, root_pkg, reaches) {
+        let e = emit_any_ty(
+          @graft.quote! { $err_id },
+          err,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        @graft.quote! { Err($err_id) => $e }
+      } else {
+        @graft.quote! { Err(_) => false }
+      }
+      @graft.quote! {
+        match $expr_q {
+          $ok_arm
+          $err_arm
+        }
+      }
+    }
+    Tuple(elems) => {
+      let pats : Array[@elab.Quote] = []
+      let checks : Array[@elab.Quote] = []
+      for i, e in elems {
+        if ty_reaches_target(e, root_pkg, reaches) {
+          let tid = @elab.Ident::hygienic("__tr_t_\{depth}_\{i}", scope)
+          pats.push(@graft.quote! { $tid })
+          checks.push(
+            emit_any_ty(
+              @graft.quote! { $tid },
+              e,
+              root_pkg,
+              root_key,
+              root_snake,
+              reaches,
+              adt_names,
+              scope,
+              depth + 1,
+            ),
+          )
+        } else {
+          pats.push(@graft.quote! { _ })
+        }
+      }
+      if checks.is_empty() {
+        @graft.quote! { false }
+      } else {
+        let pat_tup = tuple_quote_tr(pats)
+        @graft.quote! {
+          {
+            let $pat_tup = $expr_q
+            $*(checks, " || ")
+          }
+        }
+      }
+    }
+    NamedTuple(fields) => {
+      let nt_id = @elab.Ident::hygienic("__tr_nt_\{depth}", scope)
+      let checks : Array[@elab.Quote] = []
+      for f in fields {
+        let (fname, fty) = f
+        if ty_reaches_target(fty, root_pkg, reaches) {
+          let fid = @elab.Ident::raw(fname)
+          checks.push(
+            emit_any_ty(
+              @graft.quote! { $nt_id.$fid },
+              fty,
+              root_pkg,
+              root_key,
+              root_snake,
+              reaches,
+              adt_names,
+              scope,
+              depth + 1,
+            ),
+          )
+        }
+      }
+      if checks.is_empty() {
+        @graft.quote! { false }
+      } else {
+        @graft.quote! {
+          {
+            let $nt_id = $expr_q
+            $*(checks, " || ")
+          }
+        }
+      }
+    }
+    Named(tr, _) => {
+      let k = type_ref_key(tr, root_pkg)
+      let fn_id = @elab.Ident::raw(
+        helper_fn_name("any", root_snake, k, root_key, adt_names),
+      )
+      @graft.quote! { $fn_id($expr_q, f) }
+    }
+    _ => @graft.quote! { false }
+  }
+}
+
+///|
+fn emit_map_ty(
+  expr_q : @elab.Quote,
+  ty : @elab.Ty,
+  root_pkg : String,
+  root_key : String,
+  root_snake : String,
+  reaches : Map[String, Bool],
+  adt_names : Map[String, String],
+  scope : @elab.ScopeId,
+  depth : Int,
+) -> @elab.Quote {
+  if !ty_reaches_target(ty, root_pkg, reaches) {
+    return expr_q
+  }
+  if unwrap_core_option_ty(ty) is Some(inner) {
+    let v_id = @elab.Ident::hygienic("__tr_opt_\{depth}", scope)
+    let inner_e = emit_map_ty(
+      @graft.quote! { $v_id },
+      inner,
+      root_pkg,
+      root_key,
+      root_snake,
+      reaches,
+      adt_names,
+      scope,
+      depth + 1,
+    )
+    return @graft.quote! {
+      match $expr_q {
+        Some($v_id) => Some($inner_e)
+        None => None
+      }
+    }
+  }
+  match ty {
+    Named({ pkg, name: "Array" }, [inner]) if is_core_pkg_tr(pkg) => {
+      let el_id = @elab.Ident::hygienic("__tr_el_\{depth}", scope)
+      let out_id = @elab.Ident::hygienic("__tr_arr_\{depth}", scope)
+      let src_id = @elab.Ident::hygienic("__tr_src_\{depth}", scope)
+      let inner_e = emit_map_ty(
+        @graft.quote! { $el_id },
+        inner,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      @graft.quote! {
+        {
+          let $src_id = $expr_q
+          let $out_id : Array[$inner] = Array(capacity=$src_id.length())
+          for $el_id in $src_id {
+            $out_id.push($inner_e)
+          }
+          $out_id
+        }
+      }
+    }
+    Named({ pkg, name: "ArrayView" }, [inner]) if is_core_pkg_tr(pkg) => {
+      let el_id = @elab.Ident::hygienic("__tr_el_\{depth}", scope)
+      let out_id = @elab.Ident::hygienic("__tr_arr_\{depth}", scope)
+      let src_id = @elab.Ident::hygienic("__tr_src_\{depth}", scope)
+      let inner_e = emit_map_ty(
+        @graft.quote! { $el_id },
+        inner,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      @graft.quote! {
+        {
+          let $src_id = $expr_q
+          let $out_id : Array[$inner] = Array(capacity=$src_id.length())
+          for $el_id in $src_id {
+            $out_id.push($inner_e)
+          }
+          $out_id[:]
+        }
+      }
+    }
+    Named({ pkg, name: "FixedArray" }, [inner]) if is_core_pkg_tr(pkg) => {
+      let el_id = @elab.Ident::hygienic("__tr_el_\{depth}", scope)
+      let out_id = @elab.Ident::hygienic("__tr_arr_\{depth}", scope)
+      let src_id = @elab.Ident::hygienic("__tr_src_\{depth}", scope)
+      let inner_e = emit_map_ty(
+        @graft.quote! { $el_id },
+        inner,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      @graft.quote! {
+        {
+          let $src_id = $expr_q
+          let $out_id : Array[$inner] = Array(capacity=$src_id.length())
+          for $el_id in $src_id {
+            $out_id.push($inner_e)
+          }
+          FixedArray::from_array($out_id)
+        }
+      }
+    }
+    Named({ pkg, name: "ReadOnlyArray" }, [inner]) if is_core_pkg_tr(pkg) => {
+      let el_id = @elab.Ident::hygienic("__tr_el_\{depth}", scope)
+      let out_id = @elab.Ident::hygienic("__tr_arr_\{depth}", scope)
+      let src_id = @elab.Ident::hygienic("__tr_src_\{depth}", scope)
+      let inner_e = emit_map_ty(
+        @graft.quote! { $el_id },
+        inner,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      @graft.quote! {
+        {
+          let $src_id = $expr_q
+          let $out_id : Array[$inner] = Array(capacity=$src_id.length())
+          for $el_id in $src_id {
+            $out_id.push($inner_e)
+          }
+          ReadOnlyArray::from_array($out_id)
+        }
+      }
+    }
+    Named({ pkg, name: "Set" }, [inner]) if is_core_pkg_tr(pkg) => {
+      let el_id = @elab.Ident::hygienic("__tr_el_\{depth}", scope)
+      let out_id = @elab.Ident::hygienic("__tr_set_\{depth}", scope)
+      let src_id = @elab.Ident::hygienic("__tr_src_\{depth}", scope)
+      let inner_e = emit_map_ty(
+        @graft.quote! { $el_id },
+        inner,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      @graft.quote! {
+        {
+          let $src_id = $expr_q
+          let $out_id : Set[$inner] = Set([], capacity=$src_id.length())
+          for $el_id in $src_id {
+            $out_id.insert($inner_e)
+          }
+          $out_id
+        }
+      }
+    }
+    Named({ pkg, name: "Map" }, [k, v]) if is_core_pkg_tr(pkg) => {
+      let k_r = ty_reaches_target(k, root_pkg, reaches)
+      let k_id = @elab.Ident::hygienic("__tr_mk_\{depth}", scope)
+      let v_id = @elab.Ident::hygienic("__tr_mv_\{depth}", scope)
+      let src_id = @elab.Ident::hygienic("__tr_src_\{depth}", scope)
+      let out_id = @elab.Ident::hygienic("__tr_map_\{depth}", scope)
+      let k_e = if k_r {
+        emit_map_ty(
+          @graft.quote! { $k_id },
+          k,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+      } else {
+        @graft.quote! { $k_id }
+      }
+      let v_e = emit_map_ty(
+        @graft.quote! { $v_id },
+        v,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      @graft.quote! {
+        {
+          let $src_id = $expr_q
+          let $out_id : Map[$k, $v] = Map([], capacity=$src_id.length())
+          for $k_id, $v_id in $src_id {
+            $out_id[$k_e] = $v_e
+          }
+          $out_id
+        }
+      }
+    }
+    Named({ pkg, name: "Result" }, [ok, err]) if is_core_pkg_tr(pkg) => {
+      let ok_id = @elab.Ident::hygienic("__tr_ok_\{depth}", scope)
+      let err_id = @elab.Ident::hygienic("__tr_err_\{depth}", scope)
+      let ok_e = emit_map_ty(
+        @graft.quote! { $ok_id },
+        ok,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      let err_e = emit_map_ty(
+        @graft.quote! { $err_id },
+        err,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        depth + 1,
+      )
+      @graft.quote! {
+        match $expr_q {
+          Ok($ok_id) => Ok($ok_e)
+          Err($err_id) => Err($err_e)
+        }
+      }
+    }
+    Tuple(elems) => {
+      let pats : Array[@elab.Quote] = []
+      let outs : Array[@elab.Quote] = []
+      for i, e in elems {
+        let tid = @elab.Ident::hygienic("__tr_t_\{depth}_\{i}", scope)
+        pats.push(@graft.quote! { $tid })
+        outs.push(
+          emit_map_ty(
+            @graft.quote! { $tid },
+            e,
+            root_pkg,
+            root_key,
+            root_snake,
+            reaches,
+            adt_names,
+            scope,
+            depth + 1,
+          ),
+        )
+      }
+      let pat_tup = tuple_quote_tr(pats)
+      let out_tup = tuple_quote_tr(outs)
+      @graft.quote! {
+        {
+          let $pat_tup = $expr_q
+          $out_tup
+        }
+      }
+    }
+    NamedTuple(fields) => {
+      let nt_id = @elab.Ident::hygienic("__tr_nt_\{depth}", scope)
+      let out_fields : Array[@elab.Quote] = []
+      for f in fields {
+        let (fname, fty) = f
+        let fid = @elab.Ident::raw(fname)
+        let mapped = emit_map_ty(
+          @graft.quote! { $nt_id.$fid },
+          fty,
+          root_pkg,
+          root_key,
+          root_snake,
+          reaches,
+          adt_names,
+          scope,
+          depth + 1,
+        )
+        out_fields.push(@graft.quote! { $fid = $mapped })
+      }
+      @graft.quote! {
+        {
+          let $nt_id = $expr_q
+          #($*(out_fields, ", "))
+        }
+      }
+    }
+    Named(tr, _) => {
+      let k = type_ref_key(tr, root_pkg)
+      let fn_id = @elab.Ident::raw(
+        helper_fn_name("map", root_snake, k, root_key, adt_names),
+      )
+      @graft.quote! { $fn_id($expr_q, f) }
+    }
+    _ => expr_q
+  }
+}
+
+///|
+fn build_variant_pat_and_args(
+  enum_pkg : String,
+  enum_name : String,
+  root_pkg : String,
+  v : @elab.VariantView,
+  active : Array[Bool],
+  bind_all : Bool,
+  scope : @elab.ScopeId,
+) -> (@elab.Quote, Array[@elab.Ident?]) {
+  let is_cross_pkg = !enum_pkg.is_empty() && enum_pkg != root_pkg
+  let ctor_id = @elab.Ident::raw(v.name)
+  if v.fields.is_empty() {
+    if is_cross_pkg {
+      let enum_id = @elab.Ident::pkg(enum_pkg, enum_name)
+      return (@graft.quote! { $enum_id::$ctor_id }, [])
+    }
+    return (@graft.quote! { $ctor_id }, [])
+  }
+  let pat_args : Array[@elab.Quote] = []
+  let binders : Array[@elab.Ident?] = []
+  for i, f in v.fields {
+    let want = bind_all || active[i]
+    if want {
+      let bid = @elab.Ident::hygienic("__tr_f_\{i}", scope)
+      binders.push(Some(bid))
+      match f.label {
+        Some(lbl) => {
+          let lid = @elab.Ident::raw(lbl)
+          pat_args.push(@graft.quote! { $lid=$bid })
+        }
+        None => pat_args.push(@graft.quote! { $bid })
+      }
+    } else {
+      binders.push(None)
+      match f.label {
+        Some(lbl) => {
+          let lid = @elab.Ident::raw(lbl)
+          pat_args.push(@graft.quote! { $lid=_ })
+        }
+        None => pat_args.push(@graft.quote! { _ })
+      }
+    }
+  }
+  if is_cross_pkg {
+    let enum_id = @elab.Ident::pkg(enum_pkg, enum_name)
+    (@graft.quote! { $enum_id::$ctor_id($*(pat_args, ", ")) }, binders)
+  } else {
+    (@graft.quote! { $ctor_id($*(pat_args, ", ")) }, binders)
+  }
+}
+
+///|
+fn build_variant_ctor(
+  enum_pkg : String,
+  enum_name : String,
+  root_pkg : String,
+  v : @elab.VariantView,
+  arg_exprs : Array[@elab.Quote],
+) -> @elab.Quote {
+  let is_cross_pkg = !enum_pkg.is_empty() && enum_pkg != root_pkg
+  let ctor_id = @elab.Ident::raw(v.name)
+  if v.fields.is_empty() {
+    if is_cross_pkg {
+      let enum_id = @elab.Ident::pkg(enum_pkg, enum_name)
+      return @graft.quote! { $enum_id::$ctor_id }
+    }
+    return @graft.quote! { $ctor_id }
+  }
+  let parts : Array[@elab.Quote] = []
+  for i, f in v.fields {
+    let e = arg_exprs[i]
+    match f.label {
+      Some(lbl) => {
+        let lid = @elab.Ident::raw(lbl)
+        parts.push(@graft.quote! { $lid=$e })
+      }
+      None => parts.push(e)
+    }
+  }
+  if is_cross_pkg {
+    let enum_id = @elab.Ident::pkg(enum_pkg, enum_name)
+    @graft.quote! { $enum_id::$ctor_id($*(parts, ", ")) }
+  } else {
+    @graft.quote! { $ctor_id($*(parts, ", ")) }
+  }
+}
+
+///|
+fn emit_fn_decl(
+  is_pub : Bool,
+  fn_name : String,
+  params : @elab.Quote,
+  ret : @elab.Quote,
+  body : @elab.Quote,
+) -> @elab.Quote {
+  let fn_id = @elab.Ident::raw(fn_name)
+  if is_pub {
+    @graft.quote! {
+      pub fn $fn_id($params) -> $ret {
+        $body
+      }
+    }
+  } else {
+    @graft.quote! {
+      #warnings("-unused_value")
+      fn $fn_id($params) -> $ret {
+        $body
+      }
+    }
+  }
+}
+
+///|
+fn emit_adt_traversals(
+  ctx : @elab.DeclCtx,
+  cur_key : String,
+  cur_adt : @elab.AdtView,
+  is_root : Bool,
+  is_pub : Bool,
+  root_pkg : String,
+  root_key : String,
+  root_snake : String,
+  root_ty : @elab.Ty,
+  reaches : Map[String, Bool],
+  adt_names : Map[String, String],
+) -> Array[@elab.Quote] {
+  let (_, cur_ty) = adt_name_and_ty(cur_adt, root_pkg)
+  let visit_name = helper_fn_name("visit", root_snake, cur_key, root_key, adt_names)
+  let any_name = helper_fn_name("any", root_snake, cur_key, root_key, adt_names)
+  let map_name = helper_fn_name("map", root_snake, cur_key, root_key, adt_names)
+  let fn_pub = is_pub && is_root
+
+  let out : Array[@elab.Quote] = []
+  let scope = ctx.fresh_scope()
+
+  match cur_adt {
+    Enum(e) => {
+      let visit_arms : Array[@elab.Quote] = []
+      let any_arms : Array[@elab.Quote] = []
+      let map_arms : Array[@elab.Quote] = []
+      for v in e.variants {
+        let skipped = has_skip_attr(v.attrs)
+        let (by_lbl, by_idx) = parse_variant_bind_set(v.attrs)
+        let active : Array[Bool] = []
+        let mut any_active = false
+        for fi, f in v.fields {
+          let act = !skipped &&
+            !is_variant_field_bound(fi, f.label, by_lbl, by_idx) &&
+            ty_reaches_target(f.ty, root_pkg, reaches)
+          active.push(act)
+          if act {
+            any_active = true
+          }
+        }
+        if !any_active {
+          let (wpat, _) = build_variant_pat_and_args(
+            e.pkg,
+            e.name,
+            root_pkg,
+            v,
+            active,
+            false,
+            scope,
+          )
+          visit_arms.push(@graft.quote! { $wpat => () })
+          any_arms.push(@graft.quote! { $wpat => false })
+          map_arms.push(@graft.quote! { $wpat => node })
+          continue
+        }
+        let (vpat, vbinders) = build_variant_pat_and_args(
+          e.pkg,
+          e.name,
+          root_pkg,
+          v,
+          active,
+          false,
+          scope,
+        )
+        let vstmts : Array[@elab.Quote] = []
+        for fi, f in v.fields {
+          if active[fi] {
+            if vbinders[fi] is Some(bid) {
+              vstmts.push(
+                emit_visit_ty(
+                  @graft.quote! { $bid },
+                  f.ty,
+                  root_pkg,
+                  root_key,
+                  root_snake,
+                  reaches,
+                  adt_names,
+                  scope,
+                  0,
+                ),
+              )
+            }
+          }
+        }
+        let vbody = if vstmts.length() == 1 {
+          vstmts[0]
+        } else {
+          @graft.quote! {
+            {
+              $*(vstmts, "\n")
+            }
+          }
+        }
+        visit_arms.push(@graft.quote! { $vpat => $vbody })
+
+        let achecks : Array[@elab.Quote] = []
+        for fi, f in v.fields {
+          if active[fi] {
+            if vbinders[fi] is Some(bid) {
+              achecks.push(
+                emit_any_ty(
+                  @graft.quote! { $bid },
+                  f.ty,
+                  root_pkg,
+                  root_key,
+                  root_snake,
+                  reaches,
+                  adt_names,
+                  scope,
+                  0,
+                ),
+              )
+            }
+          }
+        }
+        any_arms.push(@graft.quote! { $vpat => $*(achecks, " || ") })
+
+        let (mpat, mbinders) = build_variant_pat_and_args(
+          e.pkg,
+          e.name,
+          root_pkg,
+          v,
+          active,
+          true,
+          scope,
+        )
+        let margs : Array[@elab.Quote] = []
+        for fi, f in v.fields {
+          let bid = match mbinders[fi] {
+            Some(b) => b
+            None => @elab.Ident::raw("_")
+          }
+          if active[fi] {
+            margs.push(
+              emit_map_ty(
+                @graft.quote! { $bid },
+                f.ty,
+                root_pkg,
+                root_key,
+                root_snake,
+                reaches,
+                adt_names,
+                scope,
+                0,
+              ),
+            )
+          } else {
+            margs.push(@graft.quote! { $bid })
+          }
+        }
+        let rebuilt = build_variant_ctor(e.pkg, e.name, root_pkg, v, margs)
+        map_arms.push(@graft.quote! { $mpat => $rebuilt })
+      }
+
+      let visit_body = if is_root {
+        @graft.quote! {
+          f(node)
+          match node {
+            $*(visit_arms, "\n")
+          }
+        }
+      } else {
+        @graft.quote! {
+          match node {
+            $*(visit_arms, "\n")
+          }
+        }
+      }
+      let any_body = if is_root {
+        @graft.quote! {
+          if f(node) {
+            return true
+          }
+          match node {
+            $*(any_arms, "\n")
+          }
+        }
+      } else {
+        @graft.quote! {
+          match node {
+            $*(any_arms, "\n")
+          }
+        }
+      }
+      let map_body = if is_root {
+        @graft.quote! {
+          let rebuilt = match node {
+            $*(map_arms, "\n")
+          }
+          f(rebuilt)
+        }
+      } else {
+        @graft.quote! {
+          match node {
+            $*(map_arms, "\n")
+          }
+        }
+      }
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          visit_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> Unit raise? },
+          @graft.quote! { Unit raise? },
+          visit_body,
+        ),
+      )
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          any_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> Bool raise? },
+          @graft.quote! { Bool raise? },
+          any_body,
+        ),
+      )
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          map_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> $root_ty raise? },
+          @graft.quote! { $cur_ty raise? },
+          map_body,
+        ),
+      )
+    }
+    Struct(s) => {
+      let s_id = adt_ident_in_tr(s.pkg, s.name, root_pkg)
+      let vstmts : Array[@elab.Quote] = []
+      let achecks : Array[@elab.Quote] = []
+      let mfields : Array[@elab.Quote] = []
+      for f in s.fields {
+        let fid = @elab.Ident::raw(f.name)
+        let active = !has_skip_attr(f.attrs) &&
+          ty_reaches_target(f.ty, root_pkg, reaches)
+        if active {
+          vstmts.push(
+            emit_visit_ty(
+              @graft.quote! { node.$fid },
+              f.ty,
+              root_pkg,
+              root_key,
+              root_snake,
+              reaches,
+              adt_names,
+              scope,
+              0,
+            ),
+          )
+          achecks.push(
+            emit_any_ty(
+              @graft.quote! { node.$fid },
+              f.ty,
+              root_pkg,
+              root_key,
+              root_snake,
+              reaches,
+              adt_names,
+              scope,
+              0,
+            ),
+          )
+          let mapped = emit_map_ty(
+            @graft.quote! { node.$fid },
+            f.ty,
+            root_pkg,
+            root_key,
+            root_snake,
+            reaches,
+            adt_names,
+            scope,
+            0,
+          )
+          mfields.push(@graft.quote! { $fid: $mapped, })
+        } else {
+          mfields.push(@graft.quote! { $fid: node.$fid, })
+        }
+      }
+      let visit_body = if is_root {
+        @graft.quote! {
+          f(node)
+          $*(vstmts, "\n")
+        }
+      } else if vstmts.is_empty() {
+        @graft.quote! { () }
+      } else {
+        @graft.quote! { $*(vstmts, "\n") }
+      }
+      let any_body = if is_root {
+        if achecks.is_empty() {
+          @graft.quote! { f(node) }
+        } else {
+          @graft.quote! { f(node) || $*(achecks, " || ") }
+        }
+      } else if achecks.is_empty() {
+        @graft.quote! { false }
+      } else {
+        @graft.quote! { $*(achecks, " || ") }
+      }
+      let rebuilt = @graft.quote! {
+        $s_id::{
+          $*(mfields, "\n")
+        }
+      }
+      let map_body = if is_root {
+        @graft.quote! { f($rebuilt) }
+      } else {
+        rebuilt
+      }
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          visit_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> Unit raise? },
+          @graft.quote! { Unit raise? },
+          visit_body,
+        ),
+      )
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          any_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> Bool raise? },
+          @graft.quote! { Bool raise? },
+          any_body,
+        ),
+      )
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          map_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> $root_ty raise? },
+          @graft.quote! { $cur_ty raise? },
+          map_body,
+        ),
+      )
+    }
+    TupleStruct(ts) => {
+      let ts_id = adt_ident_in_tr(ts.pkg, ts.name, root_pkg)
+      let vstmts : Array[@elab.Quote] = []
+      let achecks : Array[@elab.Quote] = []
+      let margs : Array[@elab.Quote] = []
+      for i, fty in ts.fields {
+        if ty_reaches_target(fty, root_pkg, reaches) {
+          vstmts.push(
+            emit_visit_ty(
+              @graft.quote! { node.$i },
+              fty,
+              root_pkg,
+              root_key,
+              root_snake,
+              reaches,
+              adt_names,
+              scope,
+              0,
+            ),
+          )
+          achecks.push(
+            emit_any_ty(
+              @graft.quote! { node.$i },
+              fty,
+              root_pkg,
+              root_key,
+              root_snake,
+              reaches,
+              adt_names,
+              scope,
+              0,
+            ),
+          )
+          margs.push(
+            emit_map_ty(
+              @graft.quote! { node.$i },
+              fty,
+              root_pkg,
+              root_key,
+              root_snake,
+              reaches,
+              adt_names,
+              scope,
+              0,
+            ),
+          )
+        } else {
+          margs.push(@graft.quote! { node.$i })
+        }
+      }
+      let visit_body = if is_root {
+        @graft.quote! {
+          f(node)
+          $*(vstmts, "\n")
+        }
+      } else if vstmts.is_empty() {
+        @graft.quote! { () }
+      } else {
+        @graft.quote! { $*(vstmts, "\n") }
+      }
+      let any_body = if is_root {
+        if achecks.is_empty() {
+          @graft.quote! { f(node) }
+        } else {
+          @graft.quote! { f(node) || $*(achecks, " || ") }
+        }
+      } else if achecks.is_empty() {
+        @graft.quote! { false }
+      } else {
+        @graft.quote! { $*(achecks, " || ") }
+      }
+      let rebuilt = @graft.quote! { $ts_id($*(margs, ", ")) }
+      let map_body = if is_root {
+        @graft.quote! { f($rebuilt) }
+      } else {
+        rebuilt
+      }
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          visit_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> Unit raise? },
+          @graft.quote! { Unit raise? },
+          visit_body,
+        ),
+      )
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          any_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> Bool raise? },
+          @graft.quote! { Bool raise? },
+          any_body,
+        ),
+      )
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          map_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> $root_ty raise? },
+          @graft.quote! { $cur_ty raise? },
+          map_body,
+        ),
+      )
+    }
+    Newtype(name~, pkg~, inner_ty~, ..) => {
+      let nt_id = adt_ident_in_tr(pkg, name, root_pkg)
+      let vstmt = emit_visit_ty(
+        @graft.quote! { node.0 },
+        inner_ty,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        0,
+      )
+      let acheck = emit_any_ty(
+        @graft.quote! { node.0 },
+        inner_ty,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        0,
+      )
+      let mapped = emit_map_ty(
+        @graft.quote! { node.0 },
+        inner_ty,
+        root_pkg,
+        root_key,
+        root_snake,
+        reaches,
+        adt_names,
+        scope,
+        0,
+      )
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          visit_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> Unit raise? },
+          @graft.quote! { Unit raise? },
+          if is_root {
+            @graft.quote! {
+              f(node)
+              $vstmt
+            }
+          } else {
+            vstmt
+          },
+        ),
+      )
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          any_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> Bool raise? },
+          @graft.quote! { Bool raise? },
+          if is_root {
+            @graft.quote! { f(node) || $acheck }
+          } else {
+            acheck
+          },
+        ),
+      )
+      out.push(
+        emit_fn_decl(
+          fn_pub,
+          map_name,
+          @graft.quote! { node : $cur_ty, f : ($root_ty) -> $root_ty raise? },
+          @graft.quote! { $cur_ty raise? },
+          if is_root {
+            @graft.quote! { f($nt_id($mapped)) }
+          } else {
+            @graft.quote! { $nt_id($mapped) }
+          },
+        ),
+      )
+    }
+    OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) => ()
+  }
+  out
+}
+
+///|
+fn adt_pkg_tr(adt : @elab.AdtView) -> String {
+  match adt {
+    Enum(e) => e.pkg
+    Struct(s) => s.pkg
+    TupleStruct(ts) => ts.pkg
+    Newtype(pkg~, ..) => pkg
+    OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) => ""
+  }
+}
+
+///|
+fn validate_cross_pkg_reconstructible(
+  ctx : @elab.DeclCtx,
+  adt : @elab.AdtView,
+  root_pkg : String,
+  root_snake : String,
+  span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  match adt {
+    Enum(e) =>
+      if !e.pkg.is_empty() && e.pkg != root_pkg && !(e.vis is PubAll) {
+        ctx.fail(
+          "#@traverse.traverse cannot reconstruct cross-package enum '\{e.pkg}::\{e.name}' in map_\{root_snake} because it is not `pub(all)`",
+          span~,
+        )
+      }
+    Struct(s) =>
+      if !s.pkg.is_empty() && s.pkg != root_pkg {
+        if !(s.vis is PubAll) {
+          ctx.fail(
+            "#@traverse.traverse cannot reconstruct cross-package struct '\{s.pkg}::\{s.name}' in map_\{root_snake} because it is not `pub(all)`",
+            span~,
+          )
+        }
+        for f in s.fields {
+          if f.vis is Private {
+            ctx.fail(
+              "#@traverse.traverse cannot reconstruct cross-package struct '\{s.pkg}::\{s.name}' in map_\{root_snake} because field '\{f.name}' is private",
+              span~,
+            )
+          }
+        }
+      }
+    TupleStruct(ts) =>
+      if !ts.pkg.is_empty() && ts.pkg != root_pkg && !(ts.vis is PubAll) {
+        ctx.fail(
+          "#@traverse.traverse cannot reconstruct cross-package tuple struct '\{ts.pkg}::\{ts.name}' in map_\{root_snake} because it is not `pub(all)`",
+          span~,
+        )
+      }
+    Newtype(name~, pkg~, vis~, ..) =>
+      if !pkg.is_empty() && pkg != root_pkg && !(vis is PubAll) {
+        ctx.fail(
+          "#@traverse.traverse cannot reconstruct cross-package newtype '\{pkg}::\{name}' in map_\{root_snake} because it is not `pub(all)`",
+          span~,
+        )
+      }
+    OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) => ()
+  }
+}
+
+///|
+/// SCC-aware static AST traversal and rewrite generator (`#@traverse.traverse`).
+#graft.decl_elab("traverse", helpers=["skip", "bind"])
+pub fn elab_traverse(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let span = site.span()
+  let root_pkg = ctx.pkg_name()
+  let (root_adt, root_name, is_pub, root_ty, args_stx) : (
+    @elab.AdtView,
+    String,
+    Bool,
+    @elab.Ty,
+    @elab.Syntax,
+  ) = match site {
+    Attr(target=Enum(e), args~, ..) =>
+      (Enum(e), e.name, e.vis.is_pub(), e.self_ty_in(root_pkg), args)
+    Attr(target=Struct(s), args~, ..) =>
+      (Struct(s), s.name, s.vis.is_pub(), s.self_ty_in(root_pkg), args)
+    Attr(target=TupleStruct(ts), args~, ..) =>
+      (TupleStruct(ts), ts.name, ts.vis.is_pub(), ts.self_ty_in(root_pkg), args)
+    Attr(..) =>
+      ctx.fail("#@traverse.traverse only applies to enums and structs", span~)
+    _ =>
+      ctx.fail(
+        "#@traverse.traverse must be used as a declaration attribute",
+        span~,
+      )
+  }
+
+  if !args_stx.raw.trim().is_empty() {
+    ctx.fail(
+      "#@traverse.traverse does not accept arguments (use #@traverse.skip or #@traverse.bind(...) on variants/fields)",
+      span=args_stx.span,
+    )
+  }
+
+  if !adt_type_params_tr(root_adt).is_empty() {
+    ctx.fail(
+      "#@traverse.traverse does not yet support generic ADTs ('\{root_name}' has type parameters)",
+      span~,
+    )
+  }
+
+  if root_adt is Enum(e) && e.variants.is_empty() {
+    ctx.fail(
+      "#@traverse.traverse does not support empty enum '\{e.name}' (requires at least one variant)",
+      span~,
+    )
+  }
+
+  validate_adt_attrs(ctx, root_adt)
+
+  let root_key = adt_key(root_pkg, root_name, root_pkg)
+  let root_snake = type_to_snake(root_name)
+
+  // 1. Discover reachable ADT graph via `DeclCtx::lookup_adt_def`.
+  let adt_map : Map[String, @elab.AdtView] = Map([])
+  let adt_names : Map[String, String] = Map([])
+  let discovered_keys : Array[String] = []
+  adt_map[root_key] = root_adt
+  adt_names[root_key] = root_name
+  discovered_keys.push(root_key)
+
+  let queue : Array[String] = [root_key]
+  let mut qhead = 0
+  while qhead < queue.length() {
+    let cur_k = queue[qhead]
+    qhead += 1
+    if adt_map.get(cur_k) is Some(cur_adt) {
+      let refs = collect_adt_child_refs(cur_adt)
+      for tr in refs {
+        let rk = type_ref_key(tr, root_pkg)
+        if adt_map.contains(rk) {
+          continue
+        }
+        let looked = ctx.lookup_adt_def(tr)
+        match looked {
+          Struct(_) | TupleStruct(_) | Enum(_) | Newtype(..) => {
+            let (nm, _) = adt_name_and_ty(looked, root_pkg)
+            adt_map[rk] = looked
+            adt_names[rk] = nm
+            discovered_keys.push(rk)
+            queue.push(rk)
+          }
+          OpaqueSealed(_) | RejectedSkolem(_) | RejectedMeta(_) | NotFound(_) =>
+            ()
+        }
+      }
+    }
+  }
+
+  // 2a. Conservative reachability through generic wrapper type args so we
+  //     diagnose unsupported generic wrappers (e.g. `Spanned[Expr]`) instead
+  //     of silently skipping them.
+  let may_reach : Map[String, Bool] = Map([])
+  may_reach[root_key] = true
+  let mut may_changed = true
+  while may_changed {
+    may_changed = false
+    for k in discovered_keys {
+      if may_reach.get(k).unwrap_or(false) {
+        continue
+      }
+      if adt_map.get(k) is Some(adt) {
+        if adt_may_reach_field(adt, root_pkg, may_reach) {
+          may_reach[k] = true
+          may_changed = true
+        }
+      }
+    }
+  }
+  for k in discovered_keys {
+    if !may_reach.get(k).unwrap_or(false) {
+      continue
+    }
+    if adt_map.get(k) is Some(adt) {
+      if k != root_key {
+        validate_adt_attrs(ctx, adt)
+      }
+      diagnose_adt_unsupported_generics(
+        ctx, adt, root_pkg, root_name, may_reach, span,
+      )
+    }
+  }
+
+  // 2b. Exact least fixed point: compute set of ADTs reaching `root_key`.
+  let reaches : Map[String, Bool] = Map([])
+  reaches[root_key] = true
+  let mut changed = true
+  while changed {
+    changed = false
+    for k in discovered_keys {
+      if reaches.get(k).unwrap_or(false) {
+        continue
+      }
+      if adt_map.get(k) is Some(adt) {
+        if adt_has_reaching_field(adt, root_pkg, reaches) {
+          reaches[k] = true
+          changed = true
+        }
+      }
+    }
+  }
+
+  // Precompute collision-free helper suffixes, qualifying cross-package ADTs
+  // so two packages defining `Node` never collide.
+  let helper_suffixes : Map[String, String] = Map([])
+  let used_suffixes : Map[String, Bool] = Map([])
+  for k in discovered_keys {
+    if k == root_key || !reaches.get(k).unwrap_or(false) {
+      continue
+    }
+    let nm = adt_names.get(k).unwrap_or(k)
+    let pkg = match adt_map.get(k) {
+      Some(adt) => adt_pkg_tr(adt)
+      None => ""
+    }
+    let base_suffix = if pkg.is_empty() || pkg == root_pkg {
+      type_to_snake(nm)
+    } else {
+      "\{sanitize_pkg_slug(pkg)}__\{type_to_snake(nm)}"
+    }
+    let mut final_suffix = base_suffix
+    let mut disambig = 2
+    while used_suffixes.contains(final_suffix) {
+      final_suffix = "\{base_suffix}_\{disambig}"
+      disambig += 1
+    }
+    used_suffixes[final_suffix] = true
+    helper_suffixes[k] = final_suffix
+  }
+
+  // 3. Emit flat `visit_*`, `any_*`, and `map_*` functions for root and every
+  //    intermediate ADT in the reachability subgraph.
+  let items : Array[@elab.Quote] = []
+  let mut active_count = 0
+  for k in discovered_keys {
+    if !reaches.get(k).unwrap_or(false) {
+      continue
+    }
+    if adt_map.get(k) is Some(adt) {
+      if !adt_type_params_tr(adt).is_empty() {
+        let nm = adt_names.get(k).unwrap_or(k)
+        ctx.fail(
+          "#@traverse.traverse does not yet support generic reachable ADT '\{nm}'",
+          span~,
+        )
+      }
+      if adt is Enum(e) && e.variants.is_empty() {
+        ctx.fail(
+          "#@traverse.traverse does not support empty enum '\{e.name}' (requires at least one variant)",
+          span~,
+        )
+      }
+      validate_cross_pkg_reconstructible(ctx, adt, root_pkg, root_snake, span)
+      active_count += 1
+      let fns = emit_adt_traversals(
+        ctx,
+        k,
+        adt,
+        k == root_key,
+        is_pub,
+        root_pkg,
+        root_key,
+        root_snake,
+        root_ty,
+        reaches,
+        helper_suffixes,
+      )
+      for f in fns {
+        items.push(f)
+      }
+    }
+  }
+
+  ctx.record_hover(
+    @elab.HoverTip::new(
+      span,
+      "**`#@traverse.traverse`** on `\{root_name}` — generated `visit_\{root_snake}`, `any_\{root_snake}`, `map_\{root_snake}` across \{active_count} reachable ADT(s) (\{discovered_keys.length() - active_count} pruned)",
+    ),
+  )
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="traverse(\{root_name}: \{active_count} reachable ADT(s))",
+  )
+}

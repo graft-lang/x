@@ -1,0 +1,677 @@
+///|
+/// Extended positional `Tuple` and `NamedTuple` operations:
+/// - CPS `sequence_option`, `sequence_result`, and duals `transpose_option`,
+///   `transpose_result`
+/// - `partial` multi-argument function partial application
+/// - `Transpose` / `transpose`, `Flatten` / `flatten`, `FlattenRow` / `flatten_row`
+/// - `PrefixKeys` / `prefix_keys`, `UnprefixKeys` / `unprefix_keys`
+/// - `PathGet` / `get_path` / `set_path` / `update_path`
+/// - `MapTo`, `UniqueLabels`, `Disjoint`, `Intersect` / `intersect` / `intersect_keys`,
+///   `Partition` / `partition`, `SameKeys`.
+
+///|
+/// Maps every element of a positional `Tuple` or every field of a `NamedTuple`
+/// `X` to constant type `Out`, preserving tuple length or row labels and order.
+pub type MapTo[X, Out] = match X {
+  () => ()
+  (_, ..Tail) => (Out, ..MapTo[Tail, Out])
+  #() => #()
+  #(K : _, ..Rest) => #(K : Out, ..MapTo[Rest, Out])
+  Other => CompileError["MapTo expects a Tuple or NamedTuple, got ", Other]
+}
+
+///|
+type ValidateAllLabels[Ks : Tuple] = match Ks {
+  () => true
+  (K : Label, ..Rest) => ValidateAllLabels[Rest]
+  (
+    Bad,
+    .._
+  ) => CompileError["UniqueLabels expects a Tuple of Labels, got ", Bad]
+}
+
+///|
+type TupleHasLabel[Ks : Tuple, K : Label] = match Ks {
+  () => false
+  (K2 : Label, ..Rest) => match LabelEq[K, K2] {
+    true => true
+    false => TupleHasLabel[Rest, K]
+  }
+  (
+    Bad,
+    .._
+  ) => CompileError["UniqueLabels expects a Tuple of Labels, got ", Bad]
+}
+
+///|
+type UniqueLabelsChecked[Ks : Tuple] = match Ks {
+  () => true
+  (K : Label, ..Rest) => match TupleHasLabel[Rest, K] {
+    true => false
+    false => UniqueLabelsChecked[Rest]
+  }
+  (
+    Bad,
+    .._
+  ) => CompileError["UniqueLabels expects a Tuple of Labels, got ", Bad]
+}
+
+///|
+/// Evaluates to `true` if `Ks` is a `Tuple` of pairwise distinct `Label`s,
+/// `false` if any label appears more than once, or `CompileError` if any
+/// element is not a `Label`.
+pub type UniqueLabels[Ks : Tuple] = match ValidateAllLabels[Ks] {
+  true => UniqueLabelsChecked[Ks]
+}
+
+///|
+/// Evaluates to `true` if `NamedTuple`s `R1` and `R2` share no field labels,
+/// else `false`.
+pub type Disjoint[R1 : NamedTuple, R2 : NamedTuple] = match R1 {
+  #() => true
+  #(K : _, ..Rest) => match @tuple.HasKey[R2, K] {
+    true => false
+    false => Disjoint[Rest, R2]
+  }
+}
+
+///|
+/// Keeps fields of `R1` whose labels also appear in `R2`, preserving `R1`'s
+/// declaration order and field types.
+pub type Intersect[R1 : NamedTuple, R2 : NamedTuple] = match R1 {
+  #() => #()
+  #(K : V, ..Rest) => match @tuple.HasKey[R2, K] {
+    true => #(K : V, ..Intersect[Rest, R2])
+    false => Intersect[Rest, R2]
+  }
+}
+
+///|
+/// Splits `NamedTuple` `R` into `(@tuple.Pick[R, Ks], @tuple.Drop[R, Ks])`: the
+/// picked fields in `Ks`'s declared order and the remaining fields in `R`'s
+/// original order.
+pub type Partition[R : NamedTuple, Ks : Tuple] = match @tuple.Pick[R, Ks] {
+  Picked : NamedTuple => (Picked, @tuple.Drop[R, Ks])
+}
+
+///|
+type SubsetKeys[R1 : NamedTuple, R2 : NamedTuple] = match R1 {
+  #() => true
+  #(K : _, ..Rest) => match @tuple.HasKey[R2, K] {
+    true => SubsetKeys[Rest, R2]
+    false => false
+  }
+}
+
+///|
+/// Evaluates to `true` if `NamedTuple`s `R1` and `R2` share the exact same set
+/// of field labels (ignoring field order and field value types), else `false`.
+pub type SameKeys[R1 : NamedTuple, R2 : NamedTuple] = match @tuple.Size[R1] == @tuple.Size[R2] {
+  true => SubsetKeys[R1, R2]
+  false => false
+}
+
+///|
+/// Extracts fields of `r1` whose labels also appear in schema `R2`, preserving
+/// `R1`'s slot order and field types without requiring a runtime `R2` value.
+#graft.monomorph
+pub fn[R1 : NamedTuple, R2 : NamedTuple] intersect_keys(
+  r1 : R1,
+) -> Intersect[R1, R2] {
+  #inline match R1 {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r1)
+      #inline match @tuple.HasKey[R2, K] {
+        true => @tuple.cons_named[K](v, intersect_keys[Rest, R2](rest))
+        false => intersect_keys[Rest, R2](rest)
+      }
+    }
+  }
+}
+
+///|
+/// Extracts fields of `r1` whose labels also appear in `r2`, preserving `R1`'s
+/// declaration order and field types.
+#graft.monomorph
+pub fn[R1 : NamedTuple, R2 : NamedTuple] intersect(
+  r1 : R1,
+  r2 : R2,
+) -> Intersect[R1, R2] {
+  let _ = r2
+  intersect_keys[R1, R2](r1)
+}
+
+///|
+/// Splits `NamedTuple` `r` into `(@tuple.pick[R, Ks](r), @tuple.drop[R, Ks](r))`
+/// at zero runtime overhead.
+#graft.monomorph
+pub fn[R : NamedTuple, Ks : Tuple] partition(r : R) -> Partition[R, Ks] {
+  #inline match @tuple.Pick[R, Ks] {
+    Picked : NamedTuple => (@tuple.pick[R, Ks](r), @tuple.drop[R, Ks](r))
+    _ =>
+      @graft.compile_error!("partition expects valid Label keys present in R")
+  }
+}
+
+///|
+/// Traverses nested `NamedTuple`s along a positional tuple of `Label` segments
+/// (e.g. `PathGet[Company, ("ceo", "addr", "zip")]`).
+pub type PathGet[R, Path : Tuple] = match Path {
+  () => R
+  (K : Label, ..Rest) => match R {
+    R2 : NamedTuple => PathGet[@tuple.FieldType[R2, K], Rest]
+    Other => CompileError["cannot project field ", K, " from non-NamedTuple ", Other]
+  }
+  (Bad, .._) => CompileError["PathGet expects Label path segments, got ", Bad]
+}
+
+///|
+/// Projects a nested field along `Path` (a tuple of `Label`s) with zero
+/// intermediate allocations.
+#graft.monomorph
+pub fn[R, Path : Tuple] get_path(r : R) -> PathGet[R, Path] {
+  #inline match Path {
+    () => r
+    (K : Label, ..Rest) =>
+      #inline match R {
+        R2 : NamedTuple =>
+          get_path[@tuple.FieldType[R2, K], Rest](@tuple.field_get[R2, K](r))
+        _ =>
+          @graft.compile_error!(
+            "cannot project field from non-NamedTuple in get_path",
+          )
+      }
+    (_, .._) => @graft.compile_error!("get_path expects Label path segments")
+  }
+}
+
+///|
+/// Functionally updates a nested field along `Path` (a tuple of `Label`s) to
+/// `value`, rebuilding only the traversed `NamedTuple` spine with zero
+/// intermediate allocations.
+#graft.monomorph
+pub fn[R, Path : Tuple] set_path(r : R, value : PathGet[R, Path]) -> R {
+  #inline match Path {
+    () => {
+      let _ = r
+      value
+    }
+    (K : Label, ..Rest) =>
+      #inline match R {
+        R2 : NamedTuple =>
+          #inline match Rest {
+            () => @tuple.field_set[R2, K](r, value)
+            _ => {
+              let inner = @tuple.field_get[R2, K](r)
+              let updated = set_path[@tuple.FieldType[R2, K], Rest](
+                inner,
+                value,
+              )
+              @tuple.field_set[R2, K](r, updated)
+            }
+          }
+        _ =>
+          @graft.compile_error!(
+            "cannot update field in non-NamedTuple in set_path",
+          )
+      }
+    (_, .._) => @graft.compile_error!("set_path expects Label path segments")
+  }
+}
+
+///|
+/// Functionally transforms a nested field along `Path` (a tuple of `Label`s)
+/// by applying `f` to its current value, rebuilding only the traversed
+/// `NamedTuple` spine with zero intermediate allocations.
+#graft.monomorph
+pub fn[R, Path : Tuple] update_path(
+  r : R,
+  f : (PathGet[R, Path]) -> PathGet[R, Path],
+) -> R {
+  #inline match Path {
+    () => f(r)
+    (K : Label, ..Rest) =>
+      #inline match R {
+        R2 : NamedTuple => {
+          let inner = @tuple.field_get[R2, K](r)
+          let updated = update_path[@tuple.FieldType[R2, K], Rest](inner, f)
+          @tuple.field_set[R2, K](r, updated)
+        }
+        _ =>
+          @graft.compile_error!(
+            "cannot update field in non-NamedTuple in update_path",
+          )
+      }
+    (_, .._) => @graft.compile_error!("update_path expects Label path segments")
+  }
+}
+
+///|
+type PrefixKeysNonEmpty[R : NamedTuple, P : Label] = match R {
+  #() => #()
+  #(K : V, ..Rest) => #(LabelConcat[P, K] : V, ..PrefixKeysNonEmpty[Rest, P])
+}
+
+///|
+/// Prepends `Label` prefix `P` to every field label of `NamedTuple` `R`,
+/// preserving field order and values at zero runtime overhead.
+pub type PrefixKeys[R : NamedTuple, P : Label] = match LabelEq[P, ""] {
+  true => R
+  false => PrefixKeysNonEmpty[R, P]
+}
+
+///|
+/// Selects every field of `NamedTuple` `R` whose label starts with prefix `P`
+/// and strips `P` from each matching label, preserving declaration order.
+pub type UnprefixKeys[R : NamedTuple, P : Label] = match R {
+  #() => #()
+  #(K : V, ..Rest) => match LabelStripPrefix[K, P] {
+    () => UnprefixKeys[Rest, P]
+    (
+      "",
+    ) => CompileError["UnprefixKeys produced an empty label stripping ", P, " from ", K]
+    (Stripped : Label,) => #(Stripped : V, ..UnprefixKeys[Rest, P])
+  }
+}
+
+///|
+fn[R : NamedTuple, P : Label] prefix_keys_non_empty(
+  r : R,
+) -> PrefixKeysNonEmpty[R, P] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r)
+      @tuple.cons_named[LabelConcat[P, K]](
+        v,
+        prefix_keys_non_empty[Rest, P](rest),
+      )
+    }
+  }
+}
+
+///|
+/// Prepends `Label` prefix `P` to every field label of `r` at zero runtime overhead.
+#graft.monomorph
+pub fn[R : NamedTuple, P : Label] prefix_keys(r : R) -> PrefixKeys[R, P] {
+  #inline match LabelEq[P, ""] {
+    true => r
+    false => prefix_keys_non_empty[R, P](r)
+  }
+}
+
+///|
+/// Extracts fields of `r` whose labels start with prefix `P`, stripping `P`
+/// from each matching label at zero runtime overhead.
+#graft.monomorph
+pub fn[R : NamedTuple, P : Label] unprefix_keys(r : R) -> UnprefixKeys[R, P] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r)
+      #inline match LabelStripPrefix[K, P] {
+        () => unprefix_keys[Rest, P](rest)
+        ("",) => @graft.compile_error!("unprefix_keys produced an empty label")
+        (Stripped : Label,) =>
+          @tuple.cons_named[Stripped](v, unprefix_keys[Rest, P](rest))
+      }
+    }
+  }
+}
+
+///|
+/// Recursively flattens arbitrarily nested positional tuples into a single flat
+/// tuple. Relies on `Tuple1(T) != T` so non-tuple leaves lift soundly to `(T,)`.
+pub type Flatten[T] = match T {
+  () => ()
+  (H, ..Tail) => @tuple.Concat[Flatten[H], Flatten[Tail]]
+  Leaf => (Leaf,)
+}
+
+///|
+/// Recursively flattens arbitrarily nested positional tuples into a flat tuple.
+#graft.monomorph
+pub fn[T] flatten(t : T) -> Flatten[T] {
+  #inline match T {
+    () => ()
+    (H, ..Tail) => {
+      let (h, rest) = @tuple.split_head(t)
+      @tuple.concat(flatten(h), flatten(rest))
+    }
+    _ => (t,)
+  }
+}
+
+///|
+type FlattenField[K : Label, V, Sep : Label] = match V {
+  Sub : NamedTuple => PrefixKeys[FlattenRow[Sub, Sep], LabelConcat[K, Sep]]
+  Leaf => #(K : Leaf)
+}
+
+///|
+/// Recursively flattens nested `NamedTuple` fields of `R` into a single-level
+/// `NamedTuple`, joining nested field labels with separator `Sep`.
+pub type FlattenRow[R : NamedTuple, Sep : Label] = match R {
+  #() => #()
+  #(K : V, ..Rest) => @tuple.Concat[
+    FlattenField[K, V, Sep],
+    FlattenRow[Rest, Sep],
+  ]
+}
+
+///|
+/// Recursively flattens nested `NamedTuple` fields of `r` into a single-level
+/// `NamedTuple` using separator `Sep`, at zero runtime overhead.
+#graft.monomorph
+pub fn[R : NamedTuple, Sep : Label] flatten_row(r : R) -> FlattenRow[R, Sep] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r)
+      let head_row = #inline match V {
+        Sub : NamedTuple =>
+          prefix_keys[FlattenRow[Sub, Sep], LabelConcat[K, Sep]](
+            flatten_row[Sub, Sep](v),
+          )
+        _ => @tuple.cons_named[K](v, #())
+      }
+      @tuple.concat(head_row, flatten_row[Rest, Sep](rest))
+    }
+  }
+}
+
+///|
+type EmptyCols[Row : Tuple] = match Row {
+  () => ()
+  (_, ..Tail) => ((), ..EmptyCols[Tail])
+}
+
+///|
+type ConsCols[OrigM : Tuple, Row : Tuple, Cols : Tuple] = match (Row, Cols) {
+  ((), ()) => ()
+  ((H, ..TailR), (Col : Tuple, ..TailC)) => (
+    (H, ..Col),
+    ..ConsCols[OrigM, TailR, TailC],
+  )
+  (_, _) => CompileError["cannot transpose ragged tuple matrix ", OrigM]
+}
+
+///|
+type TransposeIn[OrigM : Tuple, CurM : Tuple] = match CurM {
+  () => ()
+  (Row : Tuple,) => ConsCols[OrigM, Row, EmptyCols[Row]]
+  (Row : Tuple, ..Rest) => ConsCols[OrigM, Row, TransposeIn[OrigM, Rest]]
+  (
+    Bad,
+    .._
+  ) => CompileError["Transpose expects a tuple of tuples, got non-tuple row ", Bad, " in ", OrigM]
+}
+
+///|
+/// Transposes a rectangular 2D positional tuple of equal-length tuples
+/// (e.g. `((Int, String), (Bool, Double))` -> `((Int, Bool), (String, Double))`).
+pub type Transpose[M : Tuple] = TransposeIn[M, M]
+
+///|
+fn[Row : Tuple] empty_cols() -> EmptyCols[Row] {
+  #inline match Row {
+    () => ()
+    (_, ..Tail) => @tuple.cons_head((), empty_cols[Tail]())
+  }
+}
+
+///|
+fn[OrigM : Tuple, Row : Tuple, Cols : Tuple] cons_cols(
+  row : Row,
+  cols : Cols,
+) -> ConsCols[OrigM, Row, Cols] {
+  #inline match (Row, Cols) {
+    ((), ()) => ()
+    ((H, ..TailR), (Col : Tuple, ..TailC)) => {
+      let (h, tail_r) = @tuple.split_head(row)
+      let (col, tail_c) = @tuple.split_head(cols)
+      @tuple.cons_head(
+        @tuple.cons_head(h, col),
+        cons_cols[OrigM, TailR, TailC](tail_r, tail_c),
+      )
+    }
+    (_, _) => @graft.compile_error!("cannot transpose ragged tuple matrix")
+  }
+}
+
+///|
+fn[OrigM : Tuple, CurM : Tuple] transpose_in(
+  m : CurM,
+) -> TransposeIn[OrigM, CurM] {
+  #inline match CurM {
+    () => ()
+    (Row : Tuple,) => {
+      let (row, _) = @tuple.split_head(m)
+      cons_cols[OrigM, Row, EmptyCols[Row]](row, empty_cols[Row]())
+    }
+    (Row : Tuple, ..Rest) => {
+      let (row, rest) = @tuple.split_head(m)
+      cons_cols[OrigM, Row, TransposeIn[OrigM, Rest]](
+        row,
+        transpose_in[OrigM, Rest](rest),
+      )
+    }
+    (_, .._) => @graft.compile_error!("transpose expects a tuple of tuples")
+  }
+}
+
+///|
+/// Transposes a rectangular 2D positional tuple of equal-length tuples at zero
+/// runtime overhead.
+#graft.monomorph
+pub fn[M : Tuple] transpose(m : M) -> Transpose[M] {
+  transpose_in[M, M](m)
+}
+
+///|
+/// Partially applies a leading tuple `prefix` to a multi-argument function `f`,
+/// returning a native multi-argument function `Fn[Rest, R] raise?`.
+#graft.monomorph
+pub fn[Prefix : Tuple, Rest : Tuple, R] partial(
+  f : Fn[@tuple.Concat[Prefix, Rest], R] raise?,
+  prefix : Prefix,
+) -> Fn[Rest, R] raise? {
+  @tuple.untuple(fn(rest) {
+    @tuple.call_tupled(f, @tuple.concat(prefix, rest))
+  })
+}
+
+///|
+fn[X, Out] sequence_option_cps(
+  x : @tuple.Map[X, Option[_]],
+  k : (X) -> Out?,
+) -> Out? {
+  #inline match X {
+    () => k(())
+    (H, ..Tail) => {
+      let (fh, ftail) = @tuple.split_head(x)
+      match fh {
+        Some(h) =>
+          sequence_option_cps[Tail, Out](
+            ftail,
+            fn(tail) { k(@tuple.cons_head(h, tail)) },
+          )
+        None => None
+      }
+    }
+    #() => k(#())
+    #(K : V, ..Rest) => {
+      let (fv, frest) = @tuple.split_head(x)
+      match fv {
+        Some(v) =>
+          sequence_option_cps[Rest, Out](
+            frest,
+            fn(rest) { k(@tuple.cons_named[K](v, rest)) },
+          )
+        None => None
+      }
+    }
+    _ => @graft.compile_error!("sequence_option expects a Tuple or NamedTuple")
+  }
+}
+
+///|
+/// Sequences a positional `Tuple` or `NamedTuple` of `Option` values
+/// (`Map[X, Option[_]] -> X?`) via CPS, short-circuiting left-to-right and
+/// allocating at most a single final tuple and `Some(...)` wrapper.
+#graft.monomorph
+pub fn[X] sequence_option(x : @tuple.Map[X, Option[_]]) -> X? {
+  sequence_option_cps[X, X](x, fn(v) { Some(v) })
+}
+
+///|
+fn[X, E, Out] sequence_result_cps(
+  x : @tuple.Map[X, Result[_, E]],
+  k : (X) -> Result[Out, E],
+) -> Result[Out, E] {
+  #inline match X {
+    () => k(())
+    (H, ..Tail) => {
+      let (fh, ftail) = @tuple.split_head(x)
+      match fh {
+        Ok(h) =>
+          sequence_result_cps[Tail, E, Out](
+            ftail,
+            fn(tail) { k(@tuple.cons_head(h, tail)) },
+          )
+        Err(e) => Err(e)
+      }
+    }
+    #() => k(#())
+    #(K : V, ..Rest) => {
+      let (fv, frest) = @tuple.split_head(x)
+      match fv {
+        Ok(v) =>
+          sequence_result_cps[Rest, E, Out](
+            frest,
+            fn(rest) { k(@tuple.cons_named[K](v, rest)) },
+          )
+        Err(e) => Err(e)
+      }
+    }
+    _ => @graft.compile_error!("sequence_result expects a Tuple or NamedTuple")
+  }
+}
+
+///|
+/// Sequences a positional `Tuple` or `NamedTuple` of `Result` values
+/// (`Map[X, Result[_, E]] -> Result[X, E]`) via CPS, short-circuiting
+/// left-to-right on the first `Err` and allocating at most a single final tuple
+/// and `Ok(...)` wrapper.
+#graft.monomorph
+pub fn[X, E] sequence_result(
+  x : @tuple.Map[X, Result[_, E]],
+) -> Result[X, E] {
+  sequence_result_cps[X, E, X](x, fn(v) { Ok(v) })
+}
+
+///|
+fn[X] none_option_shape() -> @tuple.Map[X, Option[_]] {
+  #inline match X {
+    () => ()
+    (H, ..Tail) =>
+      @tuple.cons_head((None : H?), none_option_shape[Tail]())
+    #() => #()
+    #(K : V, ..Rest) =>
+      @tuple.cons_named[K]((None : V?), none_option_shape[Rest]())
+    _ => @graft.compile_error!("transpose_option expects a Tuple or NamedTuple")
+  }
+}
+
+///|
+fn[X] some_option_shape(x : X) -> @tuple.Map[X, Option[_]] {
+  #inline match X {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(x)
+      @tuple.cons_head(Some(h), some_option_shape[Tail](tail))
+    }
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(x)
+      @tuple.cons_named[K](Some(v), some_option_shape[Rest](rest))
+    }
+    _ => @graft.compile_error!("transpose_option expects a Tuple or NamedTuple")
+  }
+}
+
+///|
+/// Distributes an outer `Option` across every element of a positional `Tuple`
+/// or every field of a `NamedTuple` (`X? -> Map[X, Option[_]]`), acting as the
+/// structural dual of `sequence_option`.
+#graft.monomorph
+pub fn[X] transpose_option(opt : X?) -> @tuple.Map[X, Option[_]] {
+  match opt {
+    Some(x) => some_option_shape[X](x)
+    None => none_option_shape[X]()
+  }
+}
+
+///|
+fn[X, E] err_result_shape(e : E) -> @tuple.Map[X, Result[_, E]] {
+  #inline match X {
+    () => {
+      let _ = e
+      ()
+    }
+    (H, ..Tail) =>
+      @tuple.cons_head((Err(e) : Result[H, E]), err_result_shape[Tail, E](e))
+    #() => {
+      let _ = e
+      #()
+    }
+    #(K : V, ..Rest) =>
+      @tuple.cons_named[K](
+        (Err(e) : Result[V, E]),
+        err_result_shape[Rest, E](e),
+      )
+    _ => @graft.compile_error!("transpose_result expects a Tuple or NamedTuple")
+  }
+}
+
+///|
+fn[X, E] ok_result_shape(x : X) -> @tuple.Map[X, Result[_, E]] {
+  #inline match X {
+    () => {
+      let _ = x
+      ()
+    }
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(x)
+      @tuple.cons_head((Ok(h) : Result[H, E]), ok_result_shape[Tail, E](tail))
+    }
+    #() => {
+      let _ = x
+      #()
+    }
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(x)
+      @tuple.cons_named[K](
+        (Ok(v) : Result[V, E]),
+        ok_result_shape[Rest, E](rest),
+      )
+    }
+    _ => @graft.compile_error!("transpose_result expects a Tuple or NamedTuple")
+  }
+}
+
+///|
+/// Distributes an outer `Result` across every element of a positional `Tuple`
+/// or every field of a `NamedTuple` (`Result[X, E] -> Map[X, Result[_, E]]`),
+/// acting as the structural dual of `sequence_result`.
+#graft.monomorph
+pub fn[X, E] transpose_result(
+  res : Result[X, E],
+) -> @tuple.Map[X, Result[_, E]] {
+  match res {
+    Ok(x) => ok_result_shape[X, E](x)
+    Err(e) => err_result_shape[X, E](e)
+  }
+}
+

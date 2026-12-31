@@ -1,0 +1,685 @@
+///|
+fn[F[_] : @fp.Functor, A] functor_id(fa : F[A]) -> F[A] {
+  F::fmap(fa, fn(x) { x })
+}
+
+///|
+fn[F[_] : @fp.Functor, A, B, C] functor_compose_fused(
+  fa : F[A],
+  f : (A) -> B,
+  g : (B) -> C,
+) -> F[C] {
+  F::fmap(fa, fn(x) { g(f(x)) })
+}
+
+///|
+fn[F[_] : @fp.Functor, A, B, C] functor_compose_chained(
+  fa : F[A],
+  f : (A) -> B,
+  g : (B) -> C,
+) -> F[C] {
+  F::fmap(F::fmap(fa, f), g)
+}
+
+///|
+fn[F[_, _] : @fp.Bifunctor, A, B] bifunctor_id(fab : F[A, B]) -> F[A, B] {
+  F::bimap(fab, fn(a) { a }, fn(b) { b })
+}
+
+///|
+fn[F[_, _] : @fp.Bifunctor, A, B, C, D, E, G] bifunctor_compose_fused(
+  fab : F[A, B],
+  f1 : (A) -> C,
+  f2 : (C) -> E,
+  g1 : (B) -> D,
+  g2 : (D) -> G,
+) -> F[E, G] {
+  F::bimap(fab, fn(a) { f2(f1(a)) }, fn(b) { g2(g1(b)) })
+}
+
+///|
+fn[F[_, _] : @fp.Bifunctor, A, B, C, D, E, G] bifunctor_compose_chained(
+  fab : F[A, B],
+  f1 : (A) -> C,
+  f2 : (C) -> E,
+  g1 : (B) -> D,
+  g2 : (D) -> G,
+) -> F[E, G] {
+  F::bimap(F::bimap(fab, f1, g1), f2, g2)
+}
+
+///|
+fn[F[_] : @fp.Applicative, A] applicative_id(v : F[A]) -> F[A] {
+  F::ap(F::pure(fn(x) { x }), v)
+}
+
+///|
+fn[F[_] : @fp.Applicative, A, B] applicative_homomorphism(
+  _proxy : F[Unit],
+  f : (A) -> B,
+  x : A,
+) -> (F[B], F[B]) {
+  (F::ap(F::pure(f), F::pure(x)), F::pure(f(x)))
+}
+
+///|
+fn[F[_] : @fp.Applicative, A, B, C] applicative_compose_lhs(
+  u : F[(B) -> C],
+  v : F[(A) -> B],
+  w : F[A],
+) -> F[C] {
+  F::ap(
+    F::ap(
+      F::ap(
+        F::pure(
+          fn(bc : (B) -> C) { fn(ab : (A) -> B) { fn(a : A) { bc(ab(a)) } } },
+        ),
+        u,
+      ),
+      v,
+    ),
+    w,
+  )
+}
+
+///|
+fn[F[_] : @fp.Applicative, A, B, C] applicative_compose_rhs(
+  u : F[(B) -> C],
+  v : F[(A) -> B],
+  w : F[A],
+) -> F[C] {
+  F::ap(u, F::ap(v, w))
+}
+
+///|
+fn[F[_] : @fp.Applicative, A, B] applicative_interchange_lhs(
+  u : F[(A) -> B],
+  y : A,
+) -> F[B] {
+  F::ap(u, F::pure(y))
+}
+
+///|
+fn[F[_] : @fp.Applicative, A, B] applicative_interchange_rhs(
+  u : F[(A) -> B],
+  y : A,
+) -> F[B] {
+  F::ap(F::pure(fn(f : (A) -> B) { f(y) }), u)
+}
+
+///|
+fn[F[_] : @fp.Applicative, A, B] applicative_fmap_via_ap(
+  fa : F[A],
+  f : (A) -> B,
+) -> F[B] {
+  F::ap(F::pure(f), fa)
+}
+
+///|
+fn[F[_] : @fp.Applicative, A, B, C] applicative_lift2_via_ap(
+  fa : F[A],
+  fb : F[B],
+  f : (A, B) -> C,
+) -> F[C] {
+  F::ap(F::ap(F::pure(fn(a) { fn(b) { f(a, b) } }), fa), fb)
+}
+
+///|
+fn[F[_] : @fp.Applicative, A, B, C] applicative_lift2_direct(
+  fa : F[A],
+  fb : F[B],
+  f : (A, B) -> C,
+) -> F[C] {
+  F::lift2(fa, fb, f)
+}
+
+///|
+fn[F[_] : @fp.Monad, A, B] monad_left_id_lhs(
+  _proxy : F[Unit],
+  a : A,
+  f : (A) -> F[B],
+) -> F[B] {
+  F::flat_map(F::pure(a), f)
+}
+
+///|
+fn[F[_] : @fp.Monad, A] monad_right_id(m : F[A]) -> F[A] {
+  F::flat_map(m, fn(x : A) -> F[A] { F::pure(x) })
+}
+
+///|
+fn[F[_] : @fp.Monad, A, B, C] monad_assoc_lhs(
+  m : F[A],
+  f : (A) -> F[B],
+  g : (B) -> F[C],
+) -> F[C] {
+  F::flat_map(F::flat_map(m, f), g)
+}
+
+///|
+fn[F[_] : @fp.Monad, A, B, C] monad_assoc_rhs(
+  m : F[A],
+  f : (A) -> F[B],
+  g : (B) -> F[C],
+) -> F[C] {
+  F::flat_map(m, fn(a : A) -> F[C] { F::flat_map(f(a), g) })
+}
+
+///|
+fn[F[_] : @fp.Monad, A, B] monad_ap_via_flat_map(
+  ff : F[(A) -> B],
+  fa : F[A],
+) -> F[B] {
+  F::flat_map(ff, fn(f : (A) -> B) -> F[B] { F::fmap(fa, f) })
+}
+
+///|
+#derive(Eq, Debug)
+struct PairBox[A] {
+  fst : A
+  snd : A
+}
+
+///|
+impl @fp.Functor for PairBox[_] {
+  fn[A, B] fmap(fa : PairBox[A], f : (A) -> B) -> PairBox[B] {
+    { fst: f(fa.fst), snd: f(fa.snd), }
+  }
+}
+
+///|
+impl @fp.Foldable for PairBox[_] {
+  fn[A, B] fold_left(fa : PairBox[A], seed : B, f : (B, A) -> B) -> B {
+    f(f(seed, fa.fst), fa.snd)
+  }
+  fn[A, B] fold_right(fa : PairBox[A], seed : B, f : (A, B) -> B) -> B {
+    f(fa.fst, f(fa.snd, seed))
+  }
+}
+
+///|
+test "fp: Functor identity and composition laws across Option, Result, Array, FixedArray, ReadOnlyArray, and custom PairBox" {
+  let f = fn(x : Int) { x * 2 + 1 }
+  let g = fn(x : Int) { x.to_string() }
+
+  // Option[_]
+  let some_val : Option[Int] = Some(10)
+  let none_val : Option[Int] = None
+  assert_eq(functor_id(some_val), some_val)
+  assert_eq(functor_id(none_val), none_val)
+  assert_eq(
+    functor_compose_fused(some_val, f, g),
+    functor_compose_chained(some_val, f, g),
+  )
+  assert_eq(
+    functor_compose_fused(none_val, f, g),
+    functor_compose_chained(none_val, f, g),
+  )
+  assert_eq(@fp.map_over(some_val, f), Some(21))
+  assert_eq(@fp.map_over(none_val, f), None)
+
+  // Result[_, E]
+  let ok_val : Result[Int, String] = Ok(20)
+  let err_val : Result[Int, String] = Err("fail")
+  assert_eq(functor_id(ok_val), ok_val)
+  assert_eq(functor_id(err_val), err_val)
+  assert_eq(
+    functor_compose_fused(ok_val, f, g),
+    functor_compose_chained(ok_val, f, g),
+  )
+  assert_eq(
+    functor_compose_fused(err_val, f, g),
+    functor_compose_chained(err_val, f, g),
+  )
+  assert_eq(@fp.map_over(ok_val, f), Ok(41))
+  assert_eq(@fp.map_over(err_val, f), Err("fail"))
+
+  // Array[_]
+  let arr : Array[Int] = [1, 2, 3]
+  let empty_arr : Array[Int] = []
+  assert_eq(functor_id(arr), arr)
+  assert_eq(functor_id(empty_arr), empty_arr)
+  assert_eq(
+    functor_compose_fused(arr, f, g),
+    functor_compose_chained(arr, f, g),
+  )
+  assert_eq(
+    functor_compose_fused(empty_arr, f, g),
+    functor_compose_chained(empty_arr, f, g),
+  )
+  assert_eq(@fp.map_over(arr, f), [3, 5, 7])
+
+  // FixedArray[_]
+  let fixed : FixedArray[Int] = [4, 5, 6]
+  let empty_fixed : FixedArray[Int] = []
+  assert_eq(functor_id(fixed), fixed)
+  assert_eq(functor_id(empty_fixed), empty_fixed)
+  assert_eq(
+    functor_compose_fused(fixed, f, g),
+    functor_compose_chained(fixed, f, g),
+  )
+  assert_eq(
+    functor_compose_fused(empty_fixed, f, g),
+    functor_compose_chained(empty_fixed, f, g),
+  )
+  assert_eq(@fp.map_over(fixed, f), [9, 11, 13])
+  assert_eq(@fp.map_over(empty_fixed, f), [])
+
+  // ReadOnlyArray[_]
+  let ro : ReadOnlyArray[Int] = [7, 8, 9]
+  let empty_ro : ReadOnlyArray[Int] = []
+  assert_eq(functor_id(ro), ro)
+  assert_eq(functor_id(empty_ro), empty_ro)
+  assert_eq(functor_compose_fused(ro, f, g), functor_compose_chained(ro, f, g))
+  assert_eq(
+    functor_compose_fused(empty_ro, f, g),
+    functor_compose_chained(empty_ro, f, g),
+  )
+  assert_eq(@fp.map_over(ro, f), [15, 17, 19])
+  assert_eq(@fp.map_over(empty_ro, f), [])
+
+  // Custom PairBox[_]
+  let pb : PairBox[Int] = { fst: 3, snd: 5, }
+  assert_eq(functor_id(pb), pb)
+  assert_eq(functor_compose_fused(pb, f, g), functor_compose_chained(pb, f, g))
+  assert_eq(@fp.map_over(pb, f), { fst: 7, snd: 11, })
+}
+
+///|
+test "fp: Bifunctor identity and composition laws on Result" {
+  let ok_val : Result[Int, String] = Ok(5)
+  let err_val : Result[Int, String] = Err("abcd")
+  let f1 = fn(n : Int) { n + 1 }
+  let f2 = fn(n : Int) { n * 3 }
+  let g1 = fn(s : String) { s.length() }
+  let g2 = fn(n : Int) { n + 10 }
+
+  // Identity law
+  assert_eq(bifunctor_id(ok_val), ok_val)
+  assert_eq(bifunctor_id(err_val), err_val)
+
+  // Composition law
+  assert_eq(
+    bifunctor_compose_fused(ok_val, f1, f2, g1, g2),
+    bifunctor_compose_chained(ok_val, f1, f2, g1, g2),
+  )
+  assert_eq(
+    bifunctor_compose_fused(err_val, f1, f2, g1, g2),
+    bifunctor_compose_chained(err_val, f1, f2, g1, g2),
+  )
+  assert_eq(bifunctor_compose_fused(ok_val, f1, f2, g1, g2), Ok(18))
+  assert_eq(bifunctor_compose_fused(err_val, f1, f2, g1, g2), Err(14))
+
+  // Monomorphized helper
+  assert_eq(@fp.bimap_over(ok_val, f1, g1), Ok(6))
+  assert_eq(@fp.bimap_over(err_val, f1, g1), Err(4))
+}
+
+///|
+test "fp: Applicative identity, homomorphism, interchange, and lift2 consistency laws" {
+  let add = fn(a : Int, b : Int) { a + b }
+  let dbl = fn(x : Int) { x * 2 }
+
+  // Option[_]: identity, homomorphism, interchange, composition
+  let o_some : Option[Int] = Some(42)
+  let o_none : Option[Int] = None
+  let _o_proxy : Option[Unit] = Some(())
+  assert_eq(applicative_id(o_some), o_some)
+  assert_eq(applicative_id(o_none), o_none)
+  let (opt_hom_l, opt_hom_r) = applicative_homomorphism(_o_proxy, dbl, 21)
+  assert_eq(opt_hom_l, opt_hom_r)
+  assert_eq(opt_hom_l, Some(42))
+  let opt_fn_some : Option[(Int) -> Int] = Some(dbl)
+  let opt_fn_none : Option[(Int) -> Int] = None
+  let opt_inc : Option[(Int) -> Int] = Some(fn(x) { x + 1 })
+  assert_eq(
+    applicative_interchange_lhs(opt_fn_some, 21),
+    applicative_interchange_rhs(opt_fn_some, 21),
+  )
+  assert_eq(
+    applicative_interchange_lhs(opt_fn_none, 21),
+    applicative_interchange_rhs(opt_fn_none, 21),
+  )
+  assert_eq(
+    applicative_compose_lhs(opt_fn_some, opt_inc, Some(10)),
+    applicative_compose_rhs(opt_fn_some, opt_inc, Some(10)),
+  )
+  assert_eq(
+    applicative_compose_lhs(opt_fn_some, opt_fn_none, Some(10)),
+    applicative_compose_rhs(opt_fn_some, opt_fn_none, Some(10)),
+  )
+
+  // Option[_]: Functor-Applicative & lift2 consistency across all 4 combinations
+  assert_eq(applicative_fmap_via_ap(o_some, dbl), @fp.map_over(o_some, dbl))
+  assert_eq(applicative_fmap_via_ap(o_none, dbl), @fp.map_over(o_none, dbl))
+  assert_eq(
+    applicative_lift2_direct(Some(10), Some(32), add),
+    applicative_lift2_via_ap(Some(10), Some(32), add),
+  )
+  assert_eq(
+    applicative_lift2_direct(Some(10), o_none, add),
+    applicative_lift2_via_ap(Some(10), o_none, add),
+  )
+  assert_eq(
+    applicative_lift2_direct(o_none, Some(32), add),
+    applicative_lift2_via_ap(o_none, Some(32), add),
+  )
+  assert_eq(
+    applicative_lift2_direct(o_none, o_none, add),
+    applicative_lift2_via_ap(o_none, o_none, add),
+  )
+  assert_eq(@fp.lift2(Some(3), Some(4), fn(x, y) { x * y }), Some(12))
+  assert_eq(@fp.lift2(Some(3), o_none, add), None)
+
+  // Result[_, E]: identity, homomorphism, interchange, composition
+  let r_ok : Result[Int, String] = Ok(20)
+  let r_ok2 : Result[Int, String] = Ok(22)
+  let r_err1 : Result[Int, String] = Err("first")
+  let r_err2 : Result[Int, String] = Err("second")
+  let _r_proxy : Result[Unit, String] = Ok(())
+  assert_eq(applicative_id(r_ok), r_ok)
+  assert_eq(applicative_id(r_err1), r_err1)
+  let (res_hom_l, res_hom_r) = applicative_homomorphism(_r_proxy, dbl, 21)
+  assert_eq(res_hom_l, res_hom_r)
+  assert_eq(res_hom_l, Ok(42))
+  let res_fn_ok : Result[(Int) -> Int, String] = Ok(dbl)
+  let res_fn_err : Result[(Int) -> Int, String] = Err("no fn")
+  let res_inc : Result[(Int) -> Int, String] = Ok(fn(x) { x + 1 })
+  assert_eq(
+    applicative_interchange_lhs(res_fn_ok, 21),
+    applicative_interchange_rhs(res_fn_ok, 21),
+  )
+  assert_eq(
+    applicative_interchange_lhs(res_fn_err, 21),
+    applicative_interchange_rhs(res_fn_err, 21),
+  )
+  assert_eq(
+    applicative_compose_lhs(res_fn_ok, res_inc, r_ok),
+    applicative_compose_rhs(res_fn_ok, res_inc, r_ok),
+  )
+  assert_eq(
+    applicative_compose_lhs(res_fn_err, res_inc, r_err1),
+    applicative_compose_rhs(res_fn_err, res_inc, r_err1),
+  )
+
+  // Result[_, E]: Functor-Applicative & lift2 consistency across all 4 combinations + left-to-right error precedence
+  assert_eq(applicative_fmap_via_ap(r_ok, dbl), @fp.map_over(r_ok, dbl))
+  assert_eq(applicative_fmap_via_ap(r_err1, dbl), @fp.map_over(r_err1, dbl))
+  assert_eq(
+    applicative_lift2_direct(r_ok, r_ok2, add),
+    applicative_lift2_via_ap(r_ok, r_ok2, add),
+  )
+  assert_eq(
+    applicative_lift2_direct(r_ok, r_err2, add),
+    applicative_lift2_via_ap(r_ok, r_err2, add),
+  )
+  assert_eq(
+    applicative_lift2_direct(r_err1, r_ok2, add),
+    applicative_lift2_via_ap(r_err1, r_ok2, add),
+  )
+  assert_eq(
+    applicative_lift2_direct(r_err1, r_err2, add),
+    applicative_lift2_via_ap(r_err1, r_err2, add),
+  )
+  assert_eq(@fp.lift2(r_ok, r_ok2, add), Ok(42))
+  assert_eq(@fp.lift2(r_err1, r_err2, add), Err("first"))
+
+  // Monomorphized pure & ap helpers on Option and Result
+  assert_eq(@fp.pure[Option[_], Int](42), Some(42))
+  let res_pure : Result[Int, String] = @fp.pure[Result[_, String], Int](7)
+  assert_eq(res_pure, Ok(7))
+  assert_eq(@fp.ap(Some(dbl), Some(21)), Some(42))
+  let ap_none : Option[Int] = @fp.ap(
+    (None : Option[(Int) -> Int]),
+    Some(21),
+  )
+  assert_eq(ap_none, None)
+  assert_eq(
+    @fp.ap((Ok(dbl) : Result[(Int) -> Int, String]), Ok(21)),
+    Ok(42),
+  )
+}
+
+///|
+test "fp: Monad left identity, right identity, associativity, ap consistency, and flat_map/and_then/join" {
+  let dbl = fn(x : Int) { x * 2 }
+
+  // Option[_] laws
+  let o_proxy : Option[Unit] = Some(())
+  let o_some : Option[Int] = Some(6)
+  let o_none : Option[Int] = None
+  let opt_half = fn(n : Int) -> Option[Int] {
+    if n % 2 == 0 {
+      Some(n / 2)
+    } else {
+      None
+    }
+  }
+  let opt_inc_str = fn(n : Int) -> Option[String] {
+    if n > 0 {
+      Some((n + 1).to_string())
+    } else {
+      None
+    }
+  }
+
+  // Left identity: flat_map(pure(a), f) == f(a)
+  assert_eq(monad_left_id_lhs(o_proxy, 6, opt_half), opt_half(6))
+  assert_eq(monad_left_id_lhs(o_proxy, 5, opt_half), opt_half(5))
+
+  // Right identity: flat_map(m, pure) == m
+  assert_eq(monad_right_id(o_some), o_some)
+  assert_eq(monad_right_id(o_none), o_none)
+
+  // Associativity: flat_map(flat_map(m, f), g) == flat_map(m, x => flat_map(f(x), g))
+  assert_eq(
+    monad_assoc_lhs(o_some, opt_half, opt_inc_str),
+    monad_assoc_rhs(o_some, opt_half, opt_inc_str),
+  )
+  assert_eq(
+    monad_assoc_lhs(Some(5), opt_half, opt_inc_str),
+    monad_assoc_rhs(Some(5), opt_half, opt_inc_str),
+  )
+  assert_eq(
+    monad_assoc_lhs(o_none, opt_half, opt_inc_str),
+    monad_assoc_rhs(o_none, opt_half, opt_inc_str),
+  )
+
+  // Applicative-Monad coherence: ap(ff, fa) == flat_map(ff, f => fmap(fa, f))
+  let opt_f_some : Option[(Int) -> Int] = Some(dbl)
+  let opt_f_none : Option[(Int) -> Int] = None
+  assert_eq(monad_ap_via_flat_map(opt_f_some, o_some), @fp.ap(opt_f_some, o_some))
+  assert_eq(monad_ap_via_flat_map(opt_f_some, o_none), @fp.ap(opt_f_some, o_none))
+  assert_eq(monad_ap_via_flat_map(opt_f_none, o_some), @fp.ap(opt_f_none, o_some))
+
+  // Monomorphized helpers: flat_map, and_then, join on Option
+  assert_eq(@fp.flat_map(o_some, opt_half), Some(3))
+  assert_eq(@fp.flat_map(o_none, opt_half), None)
+  assert_eq(@fp.and_then(Some(10), opt_half), Some(5))
+  assert_eq(@fp.join((Some(Some(42)) : Option[Option[Int]])), Some(42))
+  assert_eq(@fp.join((Some(None) : Option[Option[Int]])), None)
+  assert_eq(@fp.join((None : Option[Option[Int]])), None)
+
+  // Result[_, E] laws
+  let r_proxy : Result[Unit, String] = Ok(())
+  let r_ok : Result[Int, String] = Ok(6)
+  let r_err : Result[Int, String] = Err("initial")
+  let res_half = fn(n : Int) -> Result[Int, String] {
+    if n % 2 == 0 {
+      Ok(n / 2)
+    } else {
+      Err("odd")
+    }
+  }
+  let res_inc_str = fn(n : Int) -> Result[String, String] {
+    if n > 0 {
+      Ok((n + 1).to_string())
+    } else {
+      Err("non-positive")
+    }
+  }
+
+  // Left identity
+  assert_eq(monad_left_id_lhs(r_proxy, 6, res_half), res_half(6))
+  assert_eq(monad_left_id_lhs(r_proxy, 5, res_half), res_half(5))
+
+  // Right identity
+  assert_eq(monad_right_id(r_ok), r_ok)
+  assert_eq(monad_right_id(r_err), r_err)
+
+  // Associativity
+  assert_eq(
+    monad_assoc_lhs(r_ok, res_half, res_inc_str),
+    monad_assoc_rhs(r_ok, res_half, res_inc_str),
+  )
+  assert_eq(
+    monad_assoc_lhs((Ok(5) : Result[Int, String]), res_half, res_inc_str),
+    monad_assoc_rhs((Ok(5) : Result[Int, String]), res_half, res_inc_str),
+  )
+  assert_eq(
+    monad_assoc_lhs((Ok(0) : Result[Int, String]), res_half, res_inc_str),
+    monad_assoc_rhs((Ok(0) : Result[Int, String]), res_half, res_inc_str),
+  )
+  assert_eq(
+    monad_assoc_lhs(r_err, res_half, res_inc_str),
+    monad_assoc_rhs(r_err, res_half, res_inc_str),
+  )
+
+  // Applicative-Monad coherence on Result
+  let res_f_ok : Result[(Int) -> Int, String] = Ok(dbl)
+  let res_f_err : Result[(Int) -> Int, String] = Err("no fn")
+  assert_eq(monad_ap_via_flat_map(res_f_ok, r_ok), @fp.ap(res_f_ok, r_ok))
+  assert_eq(monad_ap_via_flat_map(res_f_ok, r_err), @fp.ap(res_f_ok, r_err))
+  assert_eq(monad_ap_via_flat_map(res_f_err, r_ok), @fp.ap(res_f_err, r_ok))
+  assert_eq(monad_ap_via_flat_map(res_f_err, r_err), @fp.ap(res_f_err, r_err))
+
+  // Monomorphized helpers: flat_map, and_then, join on Result
+  assert_eq(@fp.flat_map(r_ok, res_half), Ok(3))
+  assert_eq(@fp.flat_map(r_err, res_half), Err("initial"))
+  assert_eq(@fp.and_then((Ok(10) : Result[Int, String]), res_half), Ok(5))
+  assert_eq(
+    @fp.join((Ok(Ok(42)) : Result[Result[Int, String], String])),
+    Ok(42),
+  )
+  assert_eq(
+    @fp.join((Ok(Err("inner")) : Result[Result[Int, String], String])),
+    Err("inner"),
+  )
+  assert_eq(
+    @fp.join((Err("outer") : Result[Result[Int, String], String])),
+    Err("outer"),
+  )
+}
+
+///|
+test "fp: Foldable fold, fold_right, any, all, is_empty, length, and to_array" {
+  // Option[_]
+  let opt_some : Option[Int] = Some(10)
+  let opt_none : Option[Int] = None
+  assert_eq(@fp.fold(opt_some, 5, fn(acc, x) { acc - x }), -5)
+  assert_eq(@fp.fold_right(opt_some, 5, fn(x, acc) { x - acc }), 5)
+  assert_eq(@fp.fold(opt_none, 99, fn(acc, x) { acc + x }), 99)
+  assert_eq(@fp.is_empty(opt_none), true)
+  assert_eq(@fp.is_empty(opt_some), false)
+  assert_eq(@fp.length(opt_none), 0)
+  assert_eq(@fp.length(opt_some), 1)
+  assert_eq(@fp.to_array(opt_none), [])
+  assert_eq(@fp.to_array(opt_some), [10])
+  assert_eq(@fp.any(opt_some, fn(x) { x == 10 }), true)
+  assert_eq(@fp.any(opt_none, fn(_) { true }), false)
+  assert_eq(@fp.all(opt_some, fn(x) { x > 5 }), true)
+  assert_eq(@fp.all(opt_none, fn(_) { false }), true)
+
+  // Result[_, E]
+  let res_ok : Result[Int, String] = Ok(7)
+  let res_err : Result[Int, String] = Err("oops")
+  assert_eq(@fp.fold(res_ok, 3, fn(acc, x) { acc * x }), 21)
+  assert_eq(@fp.fold_right(res_ok, 3, fn(x, acc) { x - acc }), 4)
+  assert_eq(@fp.fold(res_err, 42, fn(acc, x) { acc + x }), 42)
+  assert_eq(@fp.is_empty(res_err), true)
+  assert_eq(@fp.is_empty(res_ok), false)
+  assert_eq(@fp.length(res_err), 0)
+  assert_eq(@fp.length(res_ok), 1)
+  assert_eq(@fp.to_array(res_err), [])
+  assert_eq(@fp.to_array(res_ok), [7])
+  assert_eq(@fp.any(res_ok, fn(x) { x == 7 }), true)
+  assert_eq(@fp.any(res_err, fn(_) { true }), false)
+  assert_eq(@fp.all(res_ok, fn(x) { x > 10 }), false)
+  assert_eq(@fp.all(res_err, fn(_) { false }), true)
+
+  // Array[_]: non-commutative fold_left vs fold_right + short-circuiting any/all
+  let arr : Array[Int] = [1, 2, 3, 4]
+  let empty_arr : Array[Int] = []
+  // fold_left: (((0 - 1) - 2) - 3) - 4 = -10
+  assert_eq(@fp.fold(arr, 0, fn(acc, x) { acc - x }), -10)
+  // fold_right: 1 - (2 - (3 - (4 - 0))) = -2
+  assert_eq(@fp.fold_right(arr, 0, fn(x, acc) { x - acc }), -2)
+  assert_eq(@fp.fold(empty_arr, 99, fn(acc, x) { acc + x }), 99)
+  assert_eq(@fp.fold_right(empty_arr, 99, fn(x, acc) { x + acc }), 99)
+  assert_eq(@fp.is_empty(empty_arr), true)
+  assert_eq(@fp.is_empty(arr), false)
+  assert_eq(@fp.length(empty_arr), 0)
+  assert_eq(@fp.length(arr), 4)
+  assert_eq(@fp.to_array(arr), [1, 2, 3, 4])
+  assert_eq(@fp.to_array(empty_arr), [])
+
+  let mut any_checks = 0
+  let found = @fp.any(
+    [2, 4, 7, 8],
+    fn(x) {
+      any_checks += 1
+      x % 2 == 1
+    },
+  )
+  assert_eq(found, true)
+  assert_eq(any_checks, 3)
+
+  let mut all_checks = 0
+  let ok_all = @fp.all(
+    [10, 11, 12, 13],
+    fn(x) {
+      all_checks += 1
+      x < 12
+    },
+  )
+  assert_eq(ok_all, false)
+  assert_eq(all_checks, 3)
+  assert_eq(@fp.all(empty_arr, fn(_) { false }), true)
+  assert_eq(@fp.any(empty_arr, fn(_) { true }), false)
+
+  // FixedArray[_]
+  let fixed : FixedArray[String] = ["a", "b", "c"]
+  let empty_fixed : FixedArray[String] = []
+  assert_eq(@fp.fold(fixed, "", fn(acc, s) { acc + s }), "abc")
+  assert_eq(@fp.fold_right(fixed, "", fn(s, acc) { acc + s }), "cba")
+  assert_eq(@fp.is_empty(empty_fixed), true)
+  assert_eq(@fp.is_empty(fixed), false)
+  assert_eq(@fp.length(empty_fixed), 0)
+  assert_eq(@fp.length(fixed), 3)
+  assert_eq(@fp.to_array(fixed), ["a", "b", "c"])
+  assert_eq(@fp.any(fixed, fn(s) { s == "b" }), true)
+  assert_eq(@fp.all(fixed, fn(s) { s.length() == 1 }), true)
+
+  // ReadOnlyArray[_]
+  let ro : ReadOnlyArray[Int] = [10, 20, 30]
+  let empty_ro : ReadOnlyArray[Int] = []
+  assert_eq(@fp.fold(ro, 0, fn(acc, x) { acc + x }), 60)
+  assert_eq(@fp.fold_right(ro, 0, fn(x, acc) { x - acc }), 20)
+  assert_eq(@fp.is_empty(empty_ro), true)
+  assert_eq(@fp.is_empty(ro), false)
+  assert_eq(@fp.length(empty_ro), 0)
+  assert_eq(@fp.length(ro), 3)
+  assert_eq(@fp.to_array(ro), [10, 20, 30])
+  assert_eq(@fp.any(ro, fn(x) { x > 25 }), true)
+  assert_eq(@fp.all(ro, fn(x) { x >= 10 }), true)
+
+  // Custom PairBox[_] (open cross-package HKT monomorphization)
+  let pb : PairBox[String] = { fst: "hello", snd: "world", }
+  assert_eq(@fp.fold(pb, "", fn(acc, s) { acc + s }), "helloworld")
+  assert_eq(@fp.fold_right(pb, "", fn(s, acc) { acc + s }), "worldhello")
+  assert_eq(@fp.is_empty(pb), false)
+  assert_eq(@fp.length(pb), 2)
+  assert_eq(@fp.to_array(pb), ["hello", "world"])
+  assert_eq(@fp.any(pb, fn(s) { s == "world" }), true)
+  assert_eq(@fp.all(pb, fn(s) { s.length() == 5 }), true)
+}
